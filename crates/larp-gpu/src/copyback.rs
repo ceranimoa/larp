@@ -227,9 +227,33 @@ pub(crate) fn behind(
 ) -> Option<ID3D12CommandList> {
     let last = runs.last()?;
     // The textures read through a buffer that the runs' lists wrote.
-    let kept = buffers::written(runs);
+    let mut kept = buffers::written(runs);
+    let kept_once = !kept.is_empty();
+    // LARP_KOPYA_ATLA=N: su dokularinin geri kopyalari yalniz her N. karede
+    // (tavan testi). LARP_KOPYA_ATLA=kare: karede bir kez; karenin ilk
+    // paketinden sonrakilerin yazdiklari borc olarak bir sonraki kopyaya kalir.
+    {
+        static ATLA: std::sync::OnceLock<i64> = std::sync::OnceLock::new();
+        static SON: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(u64::MAX);
+        let n = *ATLA.get_or_init(|| match std::env::var("LARP_KOPYA_ATLA").ok().as_deref().map(str::trim) {
+            Some("kare") => -1,
+            Some(v) => v.parse::<i64>().unwrap_or(0),
+            None => 0,
+        });
+        let f = crate::frame::current();
+        if n >= 2 && f % n as u64 != 0 {
+            kept.clear();
+        } else if n == -1 && !kept.is_empty() {
+            use std::sync::atomic::Ordering::Relaxed;
+            if SON.swap(f, Relaxed) == f {
+                buffers::not_recorded(&kept);
+                kept.clear();
+            }
+        }
+    }
     // The readback objects the runs' lists wrote, and the check's compares.
     let buffer_copies = readbacks::copies(host, runs, number);
+    sayac(kept_once, !kept.is_empty(), !buffer_copies.is_empty());
     if kept.is_empty() && buffer_copies.is_empty() {
         return None;
     }
@@ -382,4 +406,35 @@ pub(crate) fn report(frames: f64) {
         ever[WATER_READS + 1],
         ever[WATER_READS],
     );
+}
+
+
+/// SAYAC (LARP_KOPYA_ATLA ile): her ~2 sn, gonderim basina geri kopya durumu.
+fn sayac(kept_once: bool, kept: bool, rb: bool) {
+    use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+    static C: [AtomicU64; 5] = [const { AtomicU64::new(0) }; 5];
+    static T: std::sync::Mutex<Option<(std::time::Instant, u64)>> = std::sync::Mutex::new(None);
+    if std::env::var_os("LARP_KOPYA_ATLA").is_none() {
+        return;
+    }
+    C[0].fetch_add(1, Relaxed);
+    if kept_once { C[1].fetch_add(1, Relaxed); }
+    if kept { C[2].fetch_add(1, Relaxed); }
+    if rb { C[3].fetch_add(1, Relaxed); }
+    if kept || rb { C[4].fetch_add(1, Relaxed); }
+    let mut t = T.lock().unwrap_or_else(|e| e.into_inner());
+    let now = std::time::Instant::now();
+    let f = crate::frame::current();
+    match *t {
+        None => *t = Some((now, f)),
+        Some((at, f0)) if now.duration_since(at).as_secs_f64() >= 2.0 => {
+            let v: Vec<u64> = C.iter().map(|c| c.swap(0, Relaxed)).collect();
+            tracing::info!(
+                "KOPYA SAYAC 2sn: gonderim {}, su yazilan {}, su kopyalanan {}, readback {}, arka liste {}, frame sayaci +{}, readback borc (toplam) {}",
+                v[0], v[1], v[2], v[3], v[4], f.wrapping_sub(f0), readbacks::RB_OWED.load(Relaxed)
+            );
+            *t = Some((now, f));
+        }
+        _ => {}
+    }
 }

@@ -261,6 +261,7 @@ fn mode() -> Mode {
 /// bound to, and has the layer's frame threads bound as they start. Called
 /// once, before any title code runs.
 pub fn start() {
+    guc_tam();
     if bound_to().is_some() {
         larp_gpu::on_frame_thread(frame_thread);
         #[cfg(feature = "diagnostics")]
@@ -625,4 +626,33 @@ mod tests {
     fn no_l3_cache_data_returns_an_empty_mask() {
         assert_eq!(largest_cache_mask(&[], u64::MAX), 0);
     }
+}
+
+/// DENEME (LARP_GUC_TAM=1): Windows'un bu surece guc kismasi (EcoQoS:
+/// dusuk saat / verimlilik cekirdegi tercihi, zamanlayici cozunurlugunu
+/// yok sayma) kapatilir. Sadece bu surec; sistem ayari degil.
+fn guc_tam() {
+    use windows_sys::Win32::System::Threading::{
+        GetCurrentProcess, ProcessPowerThrottling, SetProcessInformation, PROCESS_POWER_THROTTLING_CURRENT_VERSION,
+        PROCESS_POWER_THROTTLING_EXECUTION_SPEED, PROCESS_POWER_THROTTLING_IGNORE_TIMER_RESOLUTION,
+        PROCESS_POWER_THROTTLING_STATE,
+    };
+    if std::env::var("LARP_GUC_TAM").as_deref() != Ok("1") {
+        return;
+    }
+    let state = PROCESS_POWER_THROTTLING_STATE {
+        Version: PROCESS_POWER_THROTTLING_CURRENT_VERSION,
+        ControlMask: PROCESS_POWER_THROTTLING_EXECUTION_SPEED | PROCESS_POWER_THROTTLING_IGNORE_TIMER_RESOLUTION,
+        StateMask: 0,
+    };
+    // SAFETY: the state is a valid PROCESS_POWER_THROTTLING_STATE of the size passed.
+    let ok = unsafe {
+        SetProcessInformation(
+            GetCurrentProcess(),
+            ProcessPowerThrottling,
+            (&raw const state).cast(),
+            std::mem::size_of::<PROCESS_POWER_THROTTLING_STATE>() as u32,
+        )
+    };
+    tracing::info!("GUC_TAM: guc kismasi kapatildi (ok={ok})");
 }

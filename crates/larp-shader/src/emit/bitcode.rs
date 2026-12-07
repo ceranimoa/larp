@@ -1188,6 +1188,13 @@ impl Module {
                     u64::from(inst_id - a)
                 };
                 match &inst.op {
+                    // DENEME (LARP_HIZLI_BOLME=1): a float division carries `arcp`
+                    // (LLVM fast-math bit 4: the driver may multiply by the reciprocal).
+                    Op::Bin(Bin::SDiv, a, b)
+                        if hizli_bolme() && matches!(self.types[inst.ty.0 as usize], TypeDef::Float) =>
+                    {
+                        w.record(2, &[rel(*a), rel(*b), Bin::SDiv as u64, 16])
+                    }
                     Op::Bin(op, a, b) => w.record(2, &[rel(*a), rel(*b), *op as u64]),
                     Op::Cast(op, v) => w.record(3, &[rel(*v), u64::from(inst.ty.0), *op as u64]),
                     Op::Cmp(p, a, b) => w.record(28, &[rel(*a), rel(*b), u64::from(*p)]),
@@ -1521,4 +1528,10 @@ mod tests {
         let bytes = m.write();
         assert!(bytes.starts_with(b"BC\xC0\xDE"));
     }
+}
+
+/// `LARP_HIZLI_BOLME=1` (DENEME): float divisions are written with `arcp`.
+fn hizli_bolme() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("LARP_HIZLI_BOLME").is_ok_and(|v| v.trim() == "1"))
 }

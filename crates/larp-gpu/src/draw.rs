@@ -6765,7 +6765,18 @@ impl State {
                     at,
                     counter.as_ref().map(|(s, _)| &s.buffer),
                     counter.as_ref().map_or(0, |(s, at)| s.offset(*at)),
-                )
+                );
+                // OLCUM (LARP_EI_BOS=N): her EI'nin arkasina N bos EI (sayaci 0):
+                // EI basina sabit maliyet.
+                let n = ei_bos();
+                if n > 0 {
+                    if let Some(zero) = ei_zero() {
+                        for _ in 0..n {
+                            list.list.ExecuteIndirect(&signature, max.max(1), &bounded, at, Some(&zero.0), 0);
+                        }
+                        EI_BOS_SENT.fetch_add(u64::from(n), Ordering::Relaxed);
+                    }
+                }
             }
         };
         #[cfg(feature = "diagnostics")]
@@ -7469,4 +7480,54 @@ mod tests {
         drop(guard);
         forget_heap_at(kept);
     }
+}
+
+
+/// OLCUM: LARP_EI_BOS (0 = kapali).
+fn ei_bos() -> u32 {
+    static N: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
+    *N.get_or_init(|| {
+        let n = std::env::var("LARP_EI_BOS").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(0);
+        if n > 0 {
+            tracing::info!(n, "OLCUM: her EI'nin arkasina bos EI (LARP_EI_BOS)");
+        }
+        n
+    })
+}
+
+static EI_BOS_SENT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+struct Zero(ID3D12Resource);
+// SAFETY: yalniz okunan, hic yazilmayan bir buffer.
+unsafe impl Send for Zero {}
+unsafe impl Sync for Zero {}
+
+/// Kartta, sifirla dolu (committed kaynaklar sifirlanmis gelir) 256 baytlik buffer.
+fn ei_zero() -> Option<&'static Zero> {
+    static Z: std::sync::OnceLock<Option<Zero>> = std::sync::OnceLock::new();
+    Z.get_or_init(|| {
+        let host = crate::host::host()?;
+        let heap = D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_DEFAULT, ..Default::default() };
+        let desc = D3D12_RESOURCE_DESC {
+            Dimension: D3D12_RESOURCE_DIMENSION_BUFFER,
+            Width: 256,
+            Height: 1,
+            DepthOrArraySize: 1,
+            MipLevels: 1,
+            SampleDesc: windows::Win32::Graphics::Dxgi::Common::DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+            Layout: D3D12_TEXTURE_LAYOUT_ROW_MAJOR,
+            ..Default::default()
+        };
+        let mut buffer: Option<ID3D12Resource> = None;
+        // SAFETY: duz bir buffer yaratimi.
+        let made = unsafe {
+            host.device.CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &desc, D3D12_RESOURCE_STATE_COMMON, None, &mut buffer)
+        };
+        if let Err(e) = &made {
+            tracing::warn!(error = %e, "OLCUM: sifir buffer yapilamadi");
+        }
+        made.ok()?;
+        buffer.map(Zero)
+    })
+    .as_ref()
 }

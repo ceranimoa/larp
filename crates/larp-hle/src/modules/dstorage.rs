@@ -515,7 +515,10 @@ fn scheduler() -> Option<&'static Scheduler> {
             .filter(|i| {
                 std::thread::Builder::new()
                     .name(format!("dstorage {i}"))
-                    .spawn(|| work(scheduler))
+                    .spawn(|| {
+                        ds_oncelik();
+                        work(scheduler)
+                    })
                     .is_ok()
             })
             .count();
@@ -524,6 +527,46 @@ fn scheduler() -> Option<&'static Scheduler> {
         larp_gpu::on_report(stats::report);
     });
     Some(scheduler)
+}
+
+/// DENEME (LARP_DS_ONCELIK): dosya acma (inflate) iscileri sehirde hizli
+/// giderken ~10 cekirdegi doldurup oyunun kare hazirlayan is parcaciklariyla
+/// yarisiyor. `1`: bu iscilerin onceligi normalin altina; `2`: ayrica
+/// verimlilik (EcoQoS) isaretli, Windows onlari tercihen E-cekirdeklerine koyar.
+fn ds_oncelik() {
+    use windows_sys::Win32::System::Threading::{
+        GetCurrentThread, SetThreadInformation, SetThreadPriority, ThreadPowerThrottling,
+        THREAD_POWER_THROTTLING_CURRENT_VERSION, THREAD_POWER_THROTTLING_EXECUTION_SPEED,
+        THREAD_POWER_THROTTLING_STATE, THREAD_PRIORITY_BELOW_NORMAL,
+    };
+    static SEVIYE: std::sync::OnceLock<u8> = std::sync::OnceLock::new();
+    let seviye = *SEVIYE.get_or_init(|| {
+        let s = std::env::var("LARP_DS_ONCELIK").ok().and_then(|v| v.trim().parse::<u8>().ok()).unwrap_or(0);
+        if s > 0 {
+            tracing::info!(seviye = s, "DENEME: dstorage iscileri dusuk oncelik (LARP_DS_ONCELIK)");
+        }
+        s
+    });
+    if seviye == 0 {
+        return;
+    }
+    // SAFETY: the current thread's pseudo handle; the state is valid and of the size passed.
+    unsafe {
+        SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL);
+        if seviye >= 2 {
+            let state = THREAD_POWER_THROTTLING_STATE {
+                Version: THREAD_POWER_THROTTLING_CURRENT_VERSION,
+                ControlMask: THREAD_POWER_THROTTLING_EXECUTION_SPEED,
+                StateMask: THREAD_POWER_THROTTLING_EXECUTION_SPEED,
+            };
+            SetThreadInformation(
+                GetCurrentThread(),
+                ThreadPowerThrottling,
+                (&raw const state).cast(),
+                std::mem::size_of::<THREAD_POWER_THROTTLING_STATE>() as u32,
+            );
+        }
+    }
 }
 
 impl Scheduler {

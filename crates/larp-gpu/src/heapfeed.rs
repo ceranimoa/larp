@@ -337,6 +337,16 @@ impl Feed {
     /// made, and nothing was taken or queued.
     fn queue(&mut self, start: usize, from: usize, to: usize, made: &mut Option<Made>) -> Result<(), Want> {
         let len = (to - from) as u64;
+        // DENEME (LARP_HEAP_DOGRUDAN=1): the card buffer is in card memory
+        // the CPU maps: the bytes go straight there, no upload, no copy.
+        let base = MAPPED.load(Ordering::Acquire);
+        if !base.is_null() {
+            // SAFETY: the mapped buffer holds the heap's whole range from `start`.
+            take(from, unsafe { base.add(from - start) }, to - from);
+            crate::submitzones::say::KOPYA[10].fetch_add(len, Ordering::Relaxed);
+            crate::submitzones::say::KOPYA[11].fetch_add(1, Ordering::Relaxed);
+            return Ok(());
+        }
         let Piece { buffer, offset, data, arena } = self.staging.cut_from(len, made)?;
         // With the check: taken into the model, and from there into the
         // upload memory (write-combined: not read back).
@@ -444,6 +454,22 @@ pub(crate) fn holds(at: u64, len: u64) -> bool {
 /// made once and never let go (the feed holds it for the run), so what
 /// is made on its buffer or answers with it needs no count of its own.
 static FED: OnceLock<Arc<Shadow>> = OnceLock::new();
+
+/// DENEME (LARP_HEAP_DOGRUDAN=1): the CPU's mapping of the card buffer,
+/// when it lies in card memory the CPU maps; null otherwise.
+static MAPPED: std::sync::atomic::AtomicPtr<u8> = std::sync::atomic::AtomicPtr::new(std::ptr::null_mut());
+
+/// Whether the heap is to be made in card memory the CPU maps (`LARP_HEAP_DOGRUDAN=1`).
+pub(crate) fn dogrudan() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var("LARP_HEAP_DOGRUDAN").as_deref() == Ok("1"))
+}
+
+/// The card buffer's CPU mapping ([`dogrudan`]), set before [`fill`].
+pub(crate) fn set_mapped(data: *mut u8) {
+    MAPPED.store(data, Ordering::Release);
+    tracing::info!("HEAP_DOGRUDAN: grafik heap'i islemcinin dogrudan yazdigi kart belleginde; kopya yok");
+}
 
 /// [`FED`], if title memory `[at, at + len)` lies in the fed heap.
 pub(crate) fn copy_holding(at: u64, len: u64) -> Option<&'static Arc<Shadow>> {

@@ -536,7 +536,57 @@ unsafe impl Send for Op {}
 static OPS: Mutex<Vec<Op>> = Mutex::new(Vec::new());
 
 fn queue(ops: impl IntoIterator<Item = Op>) {
+    let ops: Vec<Op> = ops.into_iter().collect();
+    onceden(&ops);
     OPS.lock().unwrap_or_else(|e| e.into_inner()).extend(ops);
+}
+
+/// DENEME (LARP_DOKU_ONCEDEN=1): the textures the queued ops copy into or
+/// from are made now on a worker thread, not at the submission that sends
+/// the ops (`Host::mips_send`, where making them held the submission up).
+/// A submission that reaches one still being made waits for it, as before.
+fn onceden(ops: &[Op]) {
+    struct Is(Vec<Arc<Hosted>>);
+    // SAFETY: D3D12 objects are free-threaded; `Hosted` makes its texture once, under a OnceLock.
+    unsafe impl Send for Is {}
+    static ON: std::sync::OnceLock<Option<Mutex<std::sync::mpsc::Sender<Is>>>> = std::sync::OnceLock::new();
+    let tx = ON.get_or_init(|| {
+        if std::env::var("LARP_DOKU_ONCEDEN").as_deref() != Ok("1") {
+            return None;
+        }
+        let (tx, rx) = std::sync::mpsc::channel::<Is>();
+        let rx = Arc::new(Mutex::new(rx));
+        for i in 0..2 {
+            let rx = rx.clone();
+            let _ = std::thread::Builder::new().name(format!("larp doku onceden {i}")).spawn(move || {
+                loop {
+                    let job = rx.lock().unwrap_or_else(|e| e.into_inner()).recv();
+                    let Ok(Is(list)) = job else { return };
+                    for h in list {
+                        let _ = h.texture(crate::texevents::Maker::Drain);
+                    }
+                }
+            });
+        }
+        tracing::info!("DOKU_ONCEDEN: mip dokulari arka planda onceden yapilir");
+        Some(Mutex::new(tx))
+    });
+    let Some(tx) = tx else { return };
+    let mut list = Vec::new();
+    for op in ops {
+        match op {
+            Op::Upload { into, .. } => list.push(into.clone()),
+            Op::Copy { from, into, .. } => {
+                list.push(into.clone());
+                list.push(from.clone());
+            }
+            Op::Shows { .. } => {}
+        }
+    }
+    list.retain(|h| h.made().is_none() && !h.unmade());
+    if !list.is_empty() {
+        let _ = tx.lock().unwrap_or_else(|e| e.into_inner()).send(Is(list));
+    }
 }
 
 /// What waits for the submission about to start, in order.
@@ -1529,6 +1579,7 @@ fn complete(store: &mut Store, handle: u64, r: &mut Record, c: Change) {
 /// finds it waiting, as the registry has it before the ops are queued.
 fn exchange(handle: u64, r: &Record, first: u32, shape: Arc<Shape>, hosted: Arc<Hosted>, mut ops: Vec<Op>) {
     ops.push(Op::Shows { handle, hosted: hosted.clone() });
+    onceden(&ops);
     add(EXCHANGED, 1);
     let mut queued = OPS.lock().unwrap_or_else(|e| e.into_inner());
     crate::texevents::handle_shows(handle, r.key, first, shape, hosted);

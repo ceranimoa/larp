@@ -70,6 +70,24 @@ pub(crate) enum Place {
     Wait,
     /// The frame event wait (`frame::wait`, sleeping to the tick).
     FrameWait,
+    /// SAYAC: SmallSend'in parcalari.
+    HeapFeed,
+    Sparse,
+    OpenUses,
+    SsOwned,
+    SsHeap,
+    SsCopy,
+    SsRetire,
+    SsReadback,
+    TxMips,
+    TxDrain,
+    TxDue,
+    TxLinger,
+    SsRuns,
+    MipRec,
+    MipExec,
+    MipShow,
+    MipRemake,
 }
 
 /// A wait or host call inside a place ([`within`]).
@@ -121,6 +139,23 @@ fn of(place: Place) -> Zone {
         Place::Signal => at!("the title's queue Signal"),
         Place::Wait => at!("the title's queue Wait"),
         Place::FrameWait => at!("frame event wait"),
+        Place::HeapFeed => at!("submit: heapfeed send"),
+        Place::Sparse => at!("submit: sparse send"),
+        Place::OpenUses => at!("submit: open uses"),
+        Place::SsOwned => at!("submit: SsOwned"),
+        Place::SsHeap => at!("submit: SsHeap"),
+        Place::SsCopy => at!("submit: SsCopy"),
+        Place::SsRetire => at!("submit: SsRetire"),
+        Place::SsReadback => at!("submit: SsReadback"),
+        Place::TxMips => at!("submit: TxMips"),
+        Place::TxDrain => at!("submit: TxDrain"),
+        Place::TxDue => at!("submit: TxDue"),
+        Place::TxLinger => at!("submit: TxLinger"),
+        Place::SsRuns => at!("submit: SsRuns"),
+        Place::MipRec => at!("submit: MipRec"),
+        Place::MipExec => at!("submit: MipExec"),
+        Place::MipShow => at!("submit: MipShow"),
+        Place::MipRemake => at!("submit: MipRemake"),
     })
 }
 
@@ -134,6 +169,7 @@ pub(crate) struct Opened {
 /// In `place` until the guard goes.
 pub(crate) fn enter(place: Place) -> Opened {
     if !larp_tracy::ON {
+        say::enter(place);
         return Opened { zone: None, outer: None };
     }
     let zone = of(place);
@@ -144,6 +180,7 @@ pub(crate) fn enter(place: Place) -> Opened {
 /// `Host::submit` until the guard goes: its first stage is the lock.
 pub(crate) fn submission() -> Opened {
     if !larp_tracy::ON {
+        say::enter(Place::Lock);
         return Opened { zone: None, outer: None };
     }
     let zone = larp_tracy::zone!("submission");
@@ -154,6 +191,7 @@ pub(crate) fn submission() -> Opened {
 impl Drop for Opened {
     fn drop(&mut self) {
         if !larp_tracy::ON {
+            say::leave();
             return;
         }
         // Its last stage, then itself, then the stage it interrupted
@@ -168,6 +206,7 @@ impl Drop for Opened {
 /// The next stage of a submission (or the next part of a place).
 pub(crate) fn to(place: Place) {
     if !larp_tracy::ON {
+        say::to(place);
         return;
     }
     drop(STAGE.with(|s| s.take()));
@@ -192,4 +231,85 @@ pub(crate) fn within(kind: Kind) -> Zone {
 pub(crate) fn host<R>(f: impl FnOnce() -> R) -> R {
     let _host = within(Kind::Host);
     f()
+}
+
+/// SAYAC (LARP_HAZIRLIK_SAY=1): her yer/asamanin suresi, saniyede bir log'a.
+/// Kapaliyken tek OnceLock okumasi.
+pub(crate) mod say {
+    use super::Place;
+    use std::cell::RefCell;
+    use std::sync::atomic::{AtomicU64, Ordering};
+    const N: usize = Place::MipRemake as usize + 1;
+    static US: [AtomicU64; N] = [const { AtomicU64::new(0) }; N];
+    static MAX: [AtomicU64; N] = [const { AtomicU64::new(0) }; N];
+    static CNT: [AtomicU64; N] = [const { AtomicU64::new(0) }; N];
+    static NAMES: [&str; N] = ["Lock","Plan","Blocked","Sweep","Begin","AskOnce","Steps","Preludes","Flush","Snapshots",
+        "PiecesSend","TextureSend","SmallSend","CardBefore","Execute","After","Sync","Queue","Join","Most","Land",
+        "Release","Present","Signal","Wait","FrameWait","HeapFeed","Sparse","OpenUses","SsOwned","SsHeap","SsCopy","SsRetire","SsReadback","TxMips","TxDrain","TxDue","TxLinger","SsRuns","MipRec","MipExec","MipShow","MipRemake"];
+    thread_local! {
+        // (su anki yer, baslangic, bu yerde bu girisle birikmis), dis yerler yigini
+        static CUR: RefCell<(Option<(usize, std::time::Instant)>, Vec<usize>)> = const { RefCell::new((None, Vec::new())) };
+    }
+    pub(crate) fn on() -> bool {
+        static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        *ON.get_or_init(|| std::env::var("LARP_HAZIRLIK_SAY").as_deref() == Ok("1"))
+    }
+    fn close(c: &mut Option<(usize, std::time::Instant)>, now: std::time::Instant) -> Option<usize> {
+        let (i, t) = c.take()?;
+        let us = (now - t).as_micros() as u64;
+        US[i].fetch_add(us, Ordering::Relaxed);
+        MAX[i].fetch_max(us, Ordering::Relaxed);
+        CNT[i].fetch_add(1, Ordering::Relaxed);
+        Some(i)
+    }
+    pub(crate) fn enter(place: Place) {
+        if !on() { return; }
+        let now = std::time::Instant::now();
+        CUR.with(|c| {
+            let (cur, stack) = &mut *c.borrow_mut();
+            let outer = close(cur, now);
+            stack.push(outer.map_or(usize::MAX, |i| i));
+            *cur = Some((place as usize, now));
+        });
+    }
+    pub(crate) fn to(place: Place) {
+        if !on() { return; }
+        let now = std::time::Instant::now();
+        CUR.with(|c| {
+            let (cur, _) = &mut *c.borrow_mut();
+            close(cur, now);
+            *cur = Some((place as usize, now));
+        });
+    }
+    pub(crate) fn leave() {
+        if !on() { return; }
+        let now = std::time::Instant::now();
+        CUR.with(|c| {
+            let (cur, stack) = &mut *c.borrow_mut();
+            close(cur, now);
+            if let Some(o) = stack.pop() && o != usize::MAX {
+                *cur = Some((o, now));
+            }
+        });
+    }
+    /// Kopya sayaclari: [gelen Heap, Object, Taken, Pieces, gonderilen CopyBufferRegion,
+    /// ayni hedef+kaynak+kayma ile bosluk<=256 birlesebilir, <=4096, toplam bayt, cagri]
+    pub(crate) static KOPYA: [AtomicU64; 19] = [const { AtomicU64::new(0) }; 19];
+    /// Kare basina ms (toplam) ve tek seferlik en uzun ms, buyukten kucuge.
+    pub(crate) fn report(frames: f64) {
+        if !on() { return; }
+        let mut v: Vec<(f64, f64, f64, &str)> = (0..N).map(|i| (
+            US[i].swap(0, Ordering::Relaxed) as f64 / 1000.0 / frames,
+            MAX[i].swap(0, Ordering::Relaxed) as f64 / 1000.0,
+            CNT[i].swap(0, Ordering::Relaxed) as f64 / frames,
+            NAMES[i])).filter(|x| x.0 >= 0.05).collect();
+        v.sort_by(|a, b| b.0.total_cmp(&a.0));
+        let s: Vec<String> = v.iter().map(|(a, m, c, n)| format!("{n} {a:.2}/{m:.1}/{c:.0}")).collect();
+        tracing::info!("HAZIRLIK ms/kare/enuzun/adet: {}", s.join(", "));
+        let k: Vec<f64> = KOPYA.iter().map(|c| c.swap(0, Ordering::Relaxed) as f64 / frames).collect();
+        tracing::info!(
+            "KOPYA kare basina: gelen heap {:.0} object {:.0} taken {:.0} pieces {:.0}; gonderilen {:.0}; bosluk<=256 birlesir {:.0}, <=4096 {:.0}; {:.0} bayt; {:.0} cagri; {:.0} grup; dogrudan {:.0} yazma {:.0} bayt; doku kopyasi: yukleme {:.0} mip {:.0} nesne {:.0}; mip islem {:.0} yeniden yapilan yuva {:.0}; gonderimin kendi hazirladigi doku {:.0} ({:.0} bayt)",
+            k[0], k[1], k[2], k[3], k[4], k[5], k[6], k[7], k[8], k[9], k[11], k[10], k[12], k[13], k[14], k[16], k[15], k[17], k[18]
+        );
+    }
 }

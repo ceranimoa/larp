@@ -384,6 +384,35 @@ pub(super) fn copies(host: &Host, runs: &[&HostList], number: u64) -> Vec<Copy> 
     if !writes.is_empty() {
         add(WRITER_SUBMISSIONS, 1);
     }
+    // LARP_RB_KARE=1: readback kopyalari karede bir kez. Karenin ilk
+    // kopyali gonderiminden sonrakilerin yazdiklari borc olarak bir sonraki
+    // kopyaya kalir (baslik okumayi 2-3 kare sonra yapar).
+    if rb_kare() {
+        static SON: AtomicU64 = AtomicU64::new(u64::MAX);
+        static OWED: Mutex<Vec<(Arc<Readback>, Arc<Shadow>, Vec<(usize, usize)>)>> = Mutex::new(Vec::new());
+        let mut owed = OWED.lock().unwrap_or_else(|e| e.into_inner());
+        if writes.is_empty() {
+            return Vec::new();
+        }
+        let f = crate::frame::current();
+        if SON.load(Relaxed) == f {
+            for (rb, shadow, ranges) in writes {
+                match owed.iter_mut().find(|(o, _, _)| Arc::ptr_eq(o, &rb)) {
+                    Some((_, _, m)) => m.extend(ranges),
+                    None => owed.push((rb, shadow, ranges)),
+                }
+            }
+            RB_OWED.fetch_add(1, Relaxed);
+            return Vec::new();
+        }
+        SON.store(f, Relaxed);
+        for (rb, shadow, ranges) in owed.drain(..) {
+            match writes.iter_mut().find(|(o, _, _)| Arc::ptr_eq(o, &rb)) {
+                Some((_, _, m)) => m.extend(ranges),
+                None => writes.push((rb, shadow, ranges)),
+            }
+        }
+    }
     let mut out = Vec::with_capacity(writes.len());
     for (rb, shadow, ranges) in writes {
         if !*rb.lock_alive() {
@@ -844,3 +873,11 @@ pub(super) fn report(frames: f64) {
         ever[VERIFY_DIFFERENT],
     );
 }
+
+/// `LARP_RB_KARE=1`: readback copies once a frame ([`copies`]).
+fn rb_kare() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("LARP_RB_KARE").is_ok_and(|v| v.trim() == "1"))
+}
+/// Submissions whose readback writes were owed to the next copy (`LARP_RB_KARE`).
+pub(crate) static RB_OWED: AtomicU64 = AtomicU64::new(0);

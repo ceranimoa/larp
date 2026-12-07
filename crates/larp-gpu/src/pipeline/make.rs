@@ -1262,6 +1262,7 @@ pub fn wait_until_all_made() {
         ms = began.elapsed().as_millis() as u64,
         "pipelines: the title's render phases are built, it was held until every queued pipeline was made"
     );
+    crate::host::yama_background_off();
 }
 
 /// Pipelines made of those ever queued (by workers and by title threads).

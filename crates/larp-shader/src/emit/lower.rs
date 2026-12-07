@@ -4873,6 +4873,10 @@ impl<'a> Lower<'a> {
     fn max_min(&mut self, max: bool, a: V, b: V) -> V {
         let c = self.cur;
         let r = self.binary(if max { 35 } else { 36 }, a, b);
+        if hizli_minmax() {
+            // DENEME (LARP_HIZLI_MINMAX=1): DXIL's FMax/FMin as they are (either zero of two).
+            return r;
+        }
         let (ia, ib) = (self.as_int(a), self.as_int(b));
         let either = self.s.m.bin(c, Bin::Or, ia, ib);
         let magnitude = self.s.m.i32(0x7FFF_FFFF);
@@ -4916,7 +4920,25 @@ impl<'a> Lower<'a> {
     /// toward zero; NVIDIA's, AMD's and WARP's do). f32 denormals read as zero (they round
     /// to a zero either way); an overflow is infinity to nearest, the largest half toward
     /// zero; a NaN keeps the top of its payload, quieted (as RDNA2 converts).
+    /// DENEME (`LARP_HIZLI_F16=1`): `f` as an f16 in the low bits by the host's own
+    /// conversion (`legacyF32ToF16`; NVIDIA's rounds toward zero, as `v_cvt_pkrtz`),
+    /// after a clamp to the largest half (so an overflow is that half, as toward zero
+    /// gives; infinity and NaN become it too).
+    fn f16_host(&mut self, f: V) -> V {
+        let c = self.cur;
+        let f32t = self.s.t.f32;
+        let (lo, hi) = (self.s.m.f32((-65504.0f32).to_bits()), self.s.m.f32(65504.0f32.to_bits()));
+        let x = self.s.op(c, "binary.f32", Attr::ReadNone, f32t, 35, &[f, lo]);
+        let x = self.s.op(c, "binary.f32", Attr::ReadNone, f32t, 36, &[x, hi]);
+        let i32t = self.s.t.i32;
+        self.s.op(c, "legacyF32ToF16", Attr::ReadNone, i32t, 130, &[x])
+    }
+
     fn f16_bits(&mut self, f: V, rtz: bool) -> V {
+        if hizli_f16() {
+            // DENEME (LARP_HIZLI_F16=1): every narrowing by the host's conversion.
+            return self.f16_host(f);
+        }
         let c = self.cur;
         let x = self.as_int(f);
         let k = |l: &mut Self, v: u32| l.s.m.i32(v);
@@ -5043,6 +5065,10 @@ impl<'a> Lower<'a> {
         let hi = self.binary(35, a, b);
         let t = self.binary(36, hi, third);
         let median = self.binary(35, lo, t);
+        if hizli_minmax() {
+            // DENEME (LARP_HIZLI_MINMAX=1): no NaN rule.
+            return median;
+        }
         let least = self.binary(36, lo, third);
         let nan_a = self.is_nan_f32(a);
         let nan_b = self.is_nan_f32(b);
@@ -5121,6 +5147,11 @@ impl<'a> Lower<'a> {
             return self.s.m.bin(c, Bin::Mul, a, a);
         }
         let m = self.s.m.bin(c, Bin::Mul, a, b);
+        if fast_mul() {
+            // DENEME (LARP_HIZLI_CARPMA=1): the plain product, without the
+            // `0 x anything = 0` rule (0 x inf / NaN gives NaN, -0 stays -0).
+            return m;
+        }
         let zero = self.s.m.f32(0);
         let az = self.s.m.cmp(c, pred::OEQ, a, zero);
         let bz = self.s.m.cmp(c, pred::OEQ, b, zero);
@@ -8130,15 +8161,18 @@ impl<'a> Lower<'a> {
             // The bytes the host's raw view begins early by (`view_shift`).
             let shift = self.view_shift(src)?;
             let mut raw = Vec::new();
-            for k in 0..count {
+            let step = if vec_loads() { 4 } else { 1 };
+            for k in (0..count).step_by(step) {
+                let n = (count - k).min(step as u32);
                 let b = self.cur;
                 let off = self.s.m.i32(4 * k);
                 let a = self.s.m.bin(b, Bin::Add, addr, off);
                 let a = match shift {
+                    Some(shift) if kaydirma_yok() => self.s.m.bin(self.cur, Bin::Add, a, shift),
                     Some(shift) => self.shifted(a, shift),
                     None => a,
                 };
-                let mask = self.s.m.i8(1);
+                let mask = self.s.m.i8((1u8 << n) - 1);
                 let (u, al) = (self.s.m.undef(self.s.t.i32), self.s.m.i32(4));
                 let r = self.s.op(
                     b,
@@ -8148,9 +8182,11 @@ impl<'a> Lower<'a> {
                     139,
                     &[h, a, u, mask, al],
                 );
-                let x = self.s.m.extract(b, r, 0);
-                let x = self.as_int(x);
-                raw.push((x, zero));
+                for j in 0..n {
+                    let x = self.s.m.extract(b, r, j);
+                    let x = self.as_int(x);
+                    raw.push((x, zero));
+                }
             }
             let raw = self.end_guarded(at, &raw);
             let other = self.s.m.cmp(self.cur, pred::EQ, stride, zero);
@@ -8174,14 +8210,17 @@ impl<'a> Lower<'a> {
             let h = self.handle(site, src, false, (11, 0))?;
             // The bytes the host's raw view begins early by (`view_shift`).
             let shift = self.view_shift(src)?;
-            for k in 0..count {
+            let step = if vec_loads() { 4 } else { 1 };
+            for k in (0..count).step_by(step) {
+                let n = (count - k).min(step as u32);
                 let off = self.s.m.i32(4 * k);
                 let a = self.s.m.bin(c, Bin::Add, addr, off);
                 let a = match shift {
+                    Some(shift) if kaydirma_yok() => self.s.m.bin(self.cur, Bin::Add, a, shift),
                     Some(shift) => self.shifted(a, shift),
                     None => a,
                 };
-                let mask = self.s.m.i8(1);
+                let mask = self.s.m.i8((1u8 << n) - 1);
                 let (u, al) = (self.s.m.undef(self.s.t.i32), self.s.m.i32(4));
                 let r = self.s.op(
                     c,
@@ -8191,9 +8230,11 @@ impl<'a> Lower<'a> {
                     139,
                     &[h, a, u, mask, al],
                 );
-                let x = self.s.m.extract(c, r, 0);
-                let x = self.as_int(x);
-                self.write(inst, Reg::S(code + k as u8), x, None);
+                for j in 0..n {
+                    let x = self.s.m.extract(c, r, j);
+                    let x = self.as_int(x);
+                    self.write(inst, Reg::S(code + (k + j) as u8), x, None);
+                }
             }
             return Ok(());
         }
@@ -10746,8 +10787,11 @@ impl<'a> Lower<'a> {
             "v_cvt_pkrtz_f16_f32" => {
                 let (a, bb) = (f(self, 0)?, f(self, 1)?);
                 // (toward zero whatever MODE says)
-                let lo = self.f16_bits(a, true);
-                let hi = self.f16_bits(bb, true);
+                let (lo, hi) = if hizli_f16() {
+                    (self.f16_host(a), self.f16_host(bb))
+                } else {
+                    (self.f16_bits(a, true), self.f16_bits(bb, true))
+                };
                 let sh = self.s.m.i32(16);
                 let hi = self.s.m.bin(c, Bin::Shl, hi, sh);
                 let r = self.s.m.bin(c, Bin::Or, lo, hi);
@@ -13803,7 +13847,12 @@ impl<'a> Lower<'a> {
             && index.is_none()
             && let Some(shift) = self.view_shift(src)?
         {
-            off = self.shifted(off, shift);
+            off = if kaydirma_yok() && !store && atomic.is_none() {
+                // DENEME (LARP_KAYDIRMA_YOK=1): a read skips the wrap test.
+                self.s.m.bin(self.cur, Bin::Add, off, shift)
+            } else {
+                self.shifted(off, shift)
+            };
         }
         if let Some((bits, signed)) = narrow {
             // Below a dword: raw buffers are read and written in dwords on
@@ -15620,4 +15669,49 @@ mod int_image_load_tests {
         assert!(names.iter().any(|n| n == "dx.op.textureLoad.f32"), "{names:?}");
         assert!(!names.iter().any(|n| n == "dx.op.textureLoad.i32"), "{names:?}");
     }
+}
+
+/// `LARP_VEC_LOAD=1`: a scalar buffer load of several dwords from a raw view
+/// is read four dwords at a time instead of one (fewer loads and clamps).
+fn vec_loads() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("LARP_VEC_LOAD").is_ok_and(|v| v.trim() == "1"))
+}
+
+/// `LARP_HIZLI_CARPMA=1`: a legacy multiply (`v_mul_legacy_f32`, `v_mac/mad_legacy_f32`)
+/// is the plain product (DENEME: may show NaN pixels where the title multiplies 0 by inf).
+fn fast_mul() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("LARP_HIZLI_CARPMA").is_ok_and(|v| v.trim() == "1"))
+}
+
+/// `LARP_KISKAC_YOK=1` (DENEME): a raw buffer READ (`rawBufferLoad`) keeps its byte
+/// offset as computed, without the clamp below 2 GiB (`Shader::op`). Writes and
+/// atomics stay clamped. Windows' D3D12 bounds a view's reads; a root view is
+/// not bounded either way.
+pub(crate) fn kiskac_yok() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("LARP_KISKAC_YOK").is_ok_and(|v| v.trim() == "1"))
+}
+
+/// `LARP_KAYDIRMA_YOK=1` (DENEME): a READ through a raw view that begins early adds
+/// the shift without the wrap test of `shifted` (an offset within the shift below
+/// 0 then reads the host view's first bytes instead of zeros). Writes keep it.
+fn kaydirma_yok() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("LARP_KAYDIRMA_YOK").is_ok_and(|v| v.trim() == "1"))
+}
+
+/// `LARP_HIZLI_F16=1` (DENEME): `v_cvt_pkrtz_f16_f32` by the host's conversion
+/// ([`Lower::f16_host`]) instead of the bit-exact one.
+fn hizli_f16() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("LARP_HIZLI_F16").is_ok_and(|v| v.trim() == "1"))
+}
+
+/// `LARP_HIZLI_MINMAX=1` (DENEME): `v_max/min(3)_f32` without the -0 ordering and
+/// `v_med3_f32` without the NaN rule.
+fn hizli_minmax() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("LARP_HIZLI_MINMAX").is_ok_and(|v| v.trim() == "1"))
 }

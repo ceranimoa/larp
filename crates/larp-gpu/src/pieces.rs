@@ -249,7 +249,7 @@ struct Buffer {
     /// The slots it takes.
     slots: u32,
     /// A large buffer's free units: first unit → units, apart.
-    free: Option<BTreeMap<u32, u32>>,
+    free: Option<Free>,
     /// A large buffer that is a reserved one: its memory follows its
     /// pieces' spans.
     sparse: Option<Arc<crate::sparse::Sparse>>,
@@ -455,7 +455,7 @@ impl State {
             }
             crate::descriptor::stage::changed(start, start + u64::from(slots) * LARGE);
         }
-        let free = large.then(|| BTreeMap::from([(0, UNITS)]));
+        let free = large.then(Free::whole);
         self.buffers.insert(slot, Buffer { resource, slots, free, sparse });
         if large {
             self.large_made += 1;
@@ -624,30 +624,98 @@ fn upload(len: u64) -> Option<Cut> {
     Some(cut)
 }
 
+/// DENEME (LARP_PARCA_HIZLI=1): a large buffer's free runs with, for each
+/// [`BLOCK`] units, the longest run starting there, so the first fit looks
+/// at ~1,000 block maxima and one block's runs instead of every run (a
+/// fragmented buffer has thousands). Same answer as the plain scan.
+const BLOCK: u32 = 1024;
+
+fn parca_hizli() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = std::env::var("LARP_PARCA_HIZLI").is_ok_and(|v| v.trim() == "1");
+        if on {
+            tracing::info!("DENEME: parca yer aramasi blok indeksli (LARP_PARCA_HIZLI)");
+        }
+        on
+    })
+}
+
+/// A large buffer's free units: first unit → units, apart; and the block maxima.
+struct Free {
+    map: BTreeMap<u32, u32>,
+    max: Vec<u32>,
+}
+
+impl Free {
+    fn whole() -> Free {
+        let mut f = Free { map: BTreeMap::from([(0, UNITS)]), max: Vec::new() };
+        if parca_hizli() {
+            f.max = vec![0; UNITS.div_ceil(BLOCK) as usize];
+            f.max[0] = UNITS;
+        }
+        f
+    }
+
+    /// Recomputes the maximum of the block holding unit `at`.
+    fn fix(&mut self, at: u32) {
+        if self.max.is_empty() {
+            return;
+        }
+        let b = at / BLOCK;
+        let lo = b * BLOCK;
+        if let Some(m) = self.max.get_mut(b as usize) {
+            *m = self.map.range(lo..lo.saturating_add(BLOCK)).map(|(_, &l)| l).max().unwrap_or(0);
+        }
+    }
+}
+
 /// `n` units from the first free run that has them.
-fn take_units(free: &mut BTreeMap<u32, u32>, n: u32) -> Option<u32> {
-    let (&first, &len) = free.iter().find(|&(_, &len)| len >= n)?;
-    free.remove(&first);
+fn take_units(free: &mut Free, n: u32) -> Option<u32> {
+    let (first, len) = if free.max.is_empty() {
+        let (&first, &len) = free.map.iter().find(|&(_, &len)| len >= n)?;
+        (first, len)
+    } else {
+        let b = free.max.iter().position(|&m| m >= n)? as u32;
+        let lo = b * BLOCK;
+        let (&first, &len) = free.map.range(lo..lo.saturating_add(BLOCK)).find(|&(_, &len)| len >= n)?;
+        (first, len)
+    };
+    free.map.remove(&first);
     if len > n {
-        free.insert(first + n, len - n);
+        free.map.insert(first + n, len - n);
+    }
+    free.fix(first);
+    if len > n && (first + n) / BLOCK != first / BLOCK {
+        free.fix(first + n);
     }
     Some(first)
 }
 
 /// Units `[first, first + n)` free again, joined with their neighbours.
-fn give(free: &mut BTreeMap<u32, u32>, mut first: u32, mut n: u32) {
-    if let Some((&a, &len)) = free.range(..first).next_back()
+fn give(free: &mut Free, mut first: u32, mut n: u32) {
+    let mut touched = [u32::MAX; 3];
+    if let Some((&a, &len)) = free.map.range(..first).next_back()
         && a + len == first
     {
-        free.remove(&a);
+        free.map.remove(&a);
         first = a;
         n += len;
     }
-    if let Some(&len) = free.get(&(first + n)) {
-        free.remove(&(first + n));
+    if let Some(&len) = free.map.get(&(first + n)) {
+        free.map.remove(&(first + n));
+        touched[1] = first + n;
         n += len;
     }
-    free.insert(first, n);
+    free.map.insert(first, n);
+    touched[0] = first;
+    // The run given (if not merged down) started in its own block.
+    touched[2] = first;
+    for t in touched {
+        if t != u32::MAX {
+            free.fix(t);
+        }
+    }
 }
 
 static SAID_SLOTS: std::sync::Once = std::sync::Once::new();
@@ -1547,6 +1615,109 @@ pub(crate) fn report(frames: f64) {
         );
         for line in std::mem::take(&mut *OVER_NAMED.lock().unwrap_or_else(|e| e.into_inner())).iter() {
             tracing::debug!("  pieces, a buffer object made over bytes of a live piece: {line}");
+        }
+    }
+}
+
+#[cfg(test)]
+mod parca_hizli_tests {
+    use super::*;
+
+    fn fresh(indexed: bool) -> Free {
+        let mut f = Free { map: BTreeMap::from([(0, UNITS)]), max: Vec::new() };
+        if indexed {
+            f.max = vec![0; UNITS.div_ceil(BLOCK) as usize];
+            f.max[0] = UNITS;
+        }
+        f
+    }
+
+    #[test]
+    fn indexed_first_fit_matches_the_plain_scan() {
+        let (mut a, mut b) = (fresh(false), fresh(true));
+        let mut live: Vec<(u32, u32)> = Vec::new();
+        let mut x: u64 = 0x1234_5678;
+        let mut next = || {
+            x = x.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            (x >> 33) as u32
+        };
+        for _ in 0..200_000 {
+            if live.is_empty() || next() % 3 != 0 {
+                let n = 1 + next() % if next() % 10 == 0 { 20_000 } else { 64 };
+                let ra = take_units(&mut a, n);
+                let rb = take_units(&mut b, n);
+                assert_eq!(ra, rb);
+                if let Some(f) = ra {
+                    live.push((f, n));
+                }
+            } else {
+                let i = (next() as usize) % live.len();
+                let (f, n) = live.swap_remove(i);
+                give(&mut a, f, n);
+                give(&mut b, f, n);
+            }
+            assert_eq!(a.map, b.map);
+        }
+        for (i, m) in b.max.iter().enumerate() {
+            let lo = i as u32 * BLOCK;
+            let want = b.map.range(lo..lo + BLOCK).map(|(_, &l)| l).max().unwrap_or(0);
+            assert_eq!(*m, want);
+        }
+    }
+}
+
+#[cfg(test)]
+mod parca_hizli_olcum {
+    use super::*;
+
+    fn fresh(indexed: bool) -> Free {
+        let mut f = Free { map: BTreeMap::from([(0, UNITS)]), max: Vec::new() };
+        if indexed {
+            f.max = vec![0; UNITS.div_ceil(BLOCK) as usize];
+            f.max[0] = UNITS;
+        }
+        f
+    }
+
+    /// Fills, frees every other piece (leaving `holes` holes), then times
+    /// make/release churn of mixed sizes.
+    fn run(indexed: bool, holes: usize) -> (f64, usize) {
+        let mut f = fresh(indexed);
+        let mut x: u64 = 7;
+        let mut next = || {
+            x = x.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            (x >> 33) as u32
+        };
+        let mut live = Vec::new();
+        for _ in 0..holes * 2 {
+            let n = 4 + next() % 60;
+            if let Some(a) = take_units(&mut f, n) { live.push((a, n)); }
+        }
+        let mut keep = Vec::new();
+        for (i, p) in live.into_iter().enumerate() {
+            if i % 2 == 0 { give(&mut f, p.0, p.1) } else { keep.push(p) }
+        }
+        let runs = f.map.len();
+        let mut churn: Vec<(u32, u32)> = Vec::new();
+        let t = std::time::Instant::now();
+        let ops = 200_000;
+        for i in 0..ops {
+            let n = 1 + next() % if next() % 8 == 0 { 400 } else { 70 };
+            if let Some(a) = take_units(&mut f, n) { churn.push((a, n)); }
+            if churn.len() > 2000 || i % 2 == 1 {
+                let j = (next() as usize) % churn.len().max(1);
+                if j < churn.len() { let (a, n) = churn.swap_remove(j); give(&mut f, a, n); }
+            }
+        }
+        (t.elapsed().as_nanos() as f64 / ops as f64, runs)
+    }
+
+    #[test]
+    fn olc() {
+        for holes in [10, 300, 3000, 10000] {
+            let (eski, runs) = run(false, holes);
+            let (yeni, _) = run(true, holes);
+            println!("bos aralik {runs:6}: eski {eski:8.0} ns/islem, yeni {yeni:8.0} ns/islem");
         }
     }
 }

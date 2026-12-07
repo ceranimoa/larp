@@ -128,6 +128,9 @@ pub(crate) struct Shadow {
     /// but its truth is title memory, whose bytes go up to it at its first
     /// use and at each close of a write lock on it.
     uploaded: Option<Arc<crate::bufobj::Object>>,
+    /// DENEME (LARP_NESNE_DOGRUDAN): the uploaded copy's CPU mapping in
+    /// GPU_UPLOAD memory; the title's bytes are written here at once, no copy.
+    dogrudan: *mut u8,
     /// Of a taken buffer's copy: a readback object (`crate::copyback`),
     /// whose ranges the lists declare written are copied back into title
     /// memory behind their submission.
@@ -1975,6 +1978,7 @@ impl Shadow {
             fed: false,
             lines: None,
             uploaded: None,
+            dogrudan: std::ptr::null_mut(),
             readback: None,
             held: Default::default(),
         }
@@ -2073,7 +2077,18 @@ impl Shadow {
     /// the copies of memory the GPU owns.
     fn fed_copy(start: u64, len: u64) -> Option<Shadow> {
         let size = len.next_multiple_of(1 << 16);
-        let (buffer, heap) = host()?.uav_buffer_in_heap(crate::hostmem::Pool::FedHeap, size, LEAD)?;
+        let mapped = if crate::heapfeed::dogrudan() {
+            host()?.uav_buffer_in_mapped_heap(crate::hostmem::Pool::FedHeap, size, LEAD)
+        } else {
+            None
+        };
+        let (buffer, heap) = match mapped {
+            Some((buffer, heap, data)) => {
+                crate::heapfeed::set_mapped(data);
+                (buffer, heap)
+            }
+            None => host()?.uav_buffer_in_heap(crate::hostmem::Pool::FedHeap, size, LEAD)?,
+        };
         crate::host::name(&buffer, || format!("the title's graphics heap {start:#x}+{len:#x}, fed in the card's memory"));
         // SAFETY: a live buffer.
         let gpu = unsafe { buffer.GetGPUVirtualAddress() };
@@ -2188,7 +2203,10 @@ impl Shadow {
     fn uploaded_copy(object: Arc<crate::bufobj::Object>) -> Option<Shadow> {
         let (start, len) = (object.start as u64, object.len as u64);
         let size = len.next_multiple_of(1 << 16);
-        let buffer = host()?.uav_buffer(crate::hostmem::Pool::Copies, size)?;
+        let (buffer, dogrudan) = match nesne_dogrudan().then(|| host()?.uav_buffer_mapped(crate::hostmem::Pool::Copies, size)).flatten() {
+            Some((buffer, data)) => (buffer, data),
+            None => (host()?.uav_buffer(crate::hostmem::Pool::Copies, size)?, std::ptr::null_mut()),
+        };
         crate::host::name(&buffer, || format!("buffer object {start:#x}+{len:#x}, uploaded"));
         // SAFETY: a live buffer.
         let gpu = unsafe { buffer.GetGPUVirtualAddress() };
@@ -2196,6 +2214,7 @@ impl Shadow {
         *shadow.watched.get_mut() = NOT_WATCHED;
         shadow.owned = true;
         shadow.uploaded = Some(object);
+        shadow.dogrudan = dogrudan;
         UPLOADED_LIVE[0].fetch_add(1, Ordering::Relaxed);
         UPLOADED_LIVE[1].fetch_add(size, Ordering::Relaxed);
         Some(shadow)
@@ -3867,6 +3886,9 @@ fn first_sends(
 /// bytes, whichever threads make them. Upload memory is made with the lock
 /// let go (`crate::staging`): the submitting thread waits for this lock.
 fn owned_upload(shadow: &Arc<Shadow>, why: Upload) {
+    if dogrudan_yaz(shadow, why) {
+        return;
+    }
     let mut made: Option<crate::staging::Made> = None;
     loop {
         let mut sends = OWNED_SENDS.lock().unwrap_or_else(|e| e.into_inner());
@@ -3890,6 +3912,44 @@ fn owned_upload(shadow: &Arc<Shadow>, why: Upload) {
             }
         }
     }
+}
+
+/// DENEME (LARP_NESNE_DOGRUDAN=1): uploaded buffer objects' copies in
+/// GPU_UPLOAD memory (ReBAR), written by the CPU at the close of the title's
+/// write lock: no upload memory, no copy on the copy queue, no wait for it.
+/// As on the console, the card reads the bytes the title wrote.
+fn nesne_dogrudan() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = std::env::var("LARP_NESNE_DOGRUDAN").is_ok_and(|v| v.trim() == "1");
+        if on {
+            tracing::info!("DENEME: yuklenen nesneler kart belleginde, islemci dogrudan yazar (LARP_NESNE_DOGRUDAN)");
+        }
+        on
+    })
+}
+
+/// The direct write of [`nesne_dogrudan`]: whether it was done.
+fn dogrudan_yaz(shadow: &Shadow, why: Upload) -> bool {
+    let Some(object) = &shadow.uploaded else { return false };
+    if shadow.dogrudan.is_null() {
+        return false;
+    }
+    let len = shadow.len as usize;
+    // SAFETY: the copy's mapping, of its size on 64 KiB (`len` at least),
+    // live as long as the copy.
+    let into = unsafe { std::slice::from_raw_parts_mut(shadow.dogrudan, len) };
+    if !crate::host::read_title(shadow.start as *const u8, into) {
+        into.fill(0);
+    }
+    let why = match why {
+        Upload::First => crate::bufobj::Sent::First,
+        Upload::Written | Upload::Readback => crate::bufobj::Sent::Close,
+    };
+    crate::bufobj::sent(object, why, into);
+    crate::submitzones::say::KOPYA[10].fetch_add(len as u64, Ordering::Relaxed);
+    crate::submitzones::say::KOPYA[11].fetch_add(1, Ordering::Relaxed);
+    true
 }
 
 /// No upload memory could be made for the copy `shadow`'s upload: its bytes
@@ -3917,6 +3977,11 @@ fn owned_upload_held(
 ) {
     let len = shadow.len;
     let crate::staging::Piece { buffer: upload, offset, data, arena } = piece;
+    if dogrudan_yaz(shadow, why) {
+        // The cut goes back unused: reusable at once.
+        sends.staging.taken(arena, 0);
+        return;
+    }
     // SAFETY: the upload memory's mapping, `len` bytes at least.
     let into = unsafe { std::slice::from_raw_parts_mut(data, len as usize) };
     match &shadow.uploaded {

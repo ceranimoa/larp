@@ -934,6 +934,8 @@ fn read_late(late: &Late, by_drain: bool) {
     add(if by_drain { BYTES_AT_DRAIN } else { BYTES_AT_EVENT }, f.total);
     if by_drain {
         add(DEFERRED, 1);
+        crate::submitzones::say::KOPYA[17].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        crate::submitzones::say::KOPYA[18].fetch_add(f.total, std::sync::atomic::Ordering::Relaxed);
     }
     #[cfg(feature = "diagnostics")]
     late.hosted.read_for_copy(late.address, &late.shape, _missing);
@@ -962,18 +964,35 @@ fn send_late(late: &Arc<Late>) {
     static THREAD: OnceLock<Option<Mutex<std::sync::mpsc::Sender<Arc<Late>>>>> = OnceLock::new();
     let thread = THREAD.get_or_init(|| {
         let (send, receive) = std::sync::mpsc::channel::<Arc<Late>>();
-        let work = move || {
-            crate::host::frame_thread();
-            for late in receive {
-                read_late(&late, false);
+        // DENEME (LARP_DOKU_IS=N): N texture threads share the hand-offs
+        // (a read's state says who reads it, as between the thread and a drain).
+        let n = std::env::var("LARP_DOKU_IS").ok().and_then(|v| v.trim().parse::<usize>().ok()).unwrap_or(1).clamp(1, 8);
+        let receive = Arc::new(Mutex::new(receive));
+        let mut any = false;
+        for i in 0..n {
+            let receive = receive.clone();
+            let work = move || {
+                crate::host::frame_thread();
+                loop {
+                    let next = receive.lock().unwrap_or_else(|e| e.into_inner()).recv();
+                    let Ok(late) = next else { return };
+                    read_late(&late, false);
+                }
+            };
+            let name = if i == 0 { "larp-textures".to_string() } else { format!("larp-textures {i}") };
+            match std::thread::Builder::new().name(name).spawn(work) {
+                Ok(_) => any = true,
+                Err(e) => tracing::warn!("texture events: no texture thread {i}: {e}"),
             }
-        };
-        match std::thread::Builder::new().name("larp-textures".into()).spawn(work) {
-            Ok(_) => Some(Mutex::new(send)),
-            Err(e) => {
-                tracing::warn!("texture events: no texture thread, the drains read the textures' bytes: {e}");
-                None
-            }
+        }
+        if n > 1 {
+            tracing::info!("DOKU_IS: {n} doku is parcacigi");
+        }
+        if any {
+            Some(Mutex::new(send))
+        } else {
+            tracing::warn!("texture events: no texture thread, the drains read the textures' bytes");
+            None
         }
     });
     if let Some(send) = thread {
