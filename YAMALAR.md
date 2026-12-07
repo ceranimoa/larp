@@ -74,4 +74,4 @@ The two shader switches change the shader cache key: the first launch translates
 
 ### Result
 
-One 6-minute session with the GIMZZY guards on and LOD 0.5: 29.1 fps average in game, lowest 5 s window 22.6. The shader fixes and `LARP_PAD_KENAR` are not measured in game yet.
+One 4-minute session with the GIMZZY guards on and LOD 0.5: 29.1 fps average in game, lowest 5 s window 22.6. The shader fixes and `LARP_PAD_KENAR` are not measured in game yet.
