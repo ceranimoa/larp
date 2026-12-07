@@ -68,6 +68,7 @@ The two shader switches change the shader cache key: the first launch translates
 | Variable | What it does |
 |---|---|
 | `LARP_PAD_KENAR=1` | Short button presses/releases (and trigger taps) between two input reads of the title are served in order instead of being lost: fire-button spam registers every press. Nothing older than 100 ms is replayed. |
+| `LARP_LOD_YENIDEN=1` | The title takes `lod_scale` only from a change, not from the settings block at start: the file's value was put in, but the game ran at its own 1 until the value was changed in F10 and back. Once the world is up (>= 1500 draws per frame for 6 s), the title's value and then the file's value are given once, the menu's way (the file is not written). `=lod_scale,grass_lod` names other keys. Not tried in game yet. |
 | `LARP_HEAP_KILITSIZ=1` | With `LARP_HEAP_DOGRUDAN`, descriptor bytes are written to the card without the feed's single lock |
 | `LARP_AYAR_KOMUT=1` | Test only: `ayar_komut.txt` next to the settings is applied live like an F10 menu change |
 | `LARP_TAVAN_DOSYA=<path>` | Test only (breaks the image on purpose): drops chosen barrier classes to measure their cost |

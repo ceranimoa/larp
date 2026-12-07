@@ -645,6 +645,7 @@ pub fn load(path: PathBuf) {
     });
     larp_gpu::on_alt_enter(alt_enter_switched);
     komut_izle(komut);
+    lod_yeniden();
 }
 
 /// DENEME (LARP_AYAR_KOMUT=1): ayarlarin yanindaki `ayar_komut.txt`
@@ -690,6 +691,123 @@ fn komut_izle(komut: PathBuf) {
             tracing::info!("AYAR_KOMUT: uygulandi: {}", verilen.join(", "));
         }
     });
+}
+
+/// Oyun dunyasi: iki ornek arasinda kare basina ortalama bu kadar cizim.
+const DUNYA_CIZIM: u64 = 1500;
+
+/// `ciz` cizim `kare` karede: oyun dunyasinda mi (menu/yukleme ekrani degil)?
+fn dunyada(ciz: u64, kare: u64) -> bool {
+    kare > 0 && ciz / kare >= DUNYA_CIZIM
+}
+
+/// `LARP_LOD_YENIDEN=1` (ya da `=lod_scale,grass_lod`; varsayilan kapali):
+/// oyunun LOD sistemi `lod_scale`'i ayar blogundan degil, yalnizca ayarin
+/// DEGISTIGI bildirimden aliyor: acilista dosyadaki deger bloga yazilsa da
+/// oyun kendi degeriyle (1) baslar; F10'dan bir kez degistirip geri alinca
+/// dosyadaki deger gecer (oyuncu her acilista elle yapiyordu: logda
+/// 0.25 -> 0.75 -> 0.25, ilk pencereler ~10k cizim). Burada oyun dunyasi
+/// gorulunce (kare basina >= DUNYA_CIZIM cizim, 3 ornek ust uste) ayni sey
+/// bir kez yapilir: once oyunun kendi degeri, sonra dosyadaki deger,
+/// menudeki degisiklikle ayni yoldan (dosyaya yazilmaz).
+fn lod_yeniden() {
+    let Ok(v) = std::env::var("LARP_LOD_YENIDEN") else { return };
+    let v = v.trim();
+    if v.is_empty() || v == "0" {
+        return;
+    }
+    let anahtarlar: Vec<String> = if v == "1" {
+        vec!["lod_scale".to_owned()]
+    } else {
+        v.split(',').map(|k| k.trim().to_owned()).filter(|k| !k.is_empty()).collect()
+    };
+    tracing::info!("LOD_YENIDEN: oyun dunyasi gorulunce yeniden verilecek: {}", anahtarlar.join(", "));
+    let _ = std::thread::Builder::new().name("lod-yeniden".into()).spawn(move || {
+        let ornek = std::time::Duration::from_secs(2);
+        let (mut ciz, mut kare) = (larp_gpu::drawn_so_far(), larp_gpu::frame::current());
+        let mut ust_uste = 0;
+        while ust_uste < 3 {
+            std::thread::sleep(ornek);
+            let (c, k) = (larp_gpu::drawn_so_far(), larp_gpu::frame::current());
+            ust_uste = if dunyada(c.saturating_sub(ciz), k.saturating_sub(kare)) { ust_uste + 1 } else { 0 };
+            (ciz, kare) = (c, k);
+        }
+        // Iki adim: oyunun kendi degeri (pick None), sonra dosyadaki.
+        let mut ikinci = Vec::new();
+        {
+            let mut guard = state();
+            let Some(s) = guard.as_mut() else { return };
+            if !s.live {
+                tracing::warn!("LOD_YENIDEN: ayar yoneticisinin guncellemesi baglanmamis; yapilmadi");
+                return;
+            }
+            let mut verilen = Vec::new();
+            for k in &anahtarlar {
+                let Some(o) = s.opts.iter_mut().find(|o| o.def.key == k.as_str()) else {
+                    tracing::warn!("LOD_YENIDEN: bilinmeyen anahtar {k}");
+                    continue;
+                };
+                let (Some(i), Some(t)) = (o.running, o.title) else {
+                    tracing::info!("LOD_YENIDEN: {k} dosyada oyunun kendi degerinde; gerek yok");
+                    continue;
+                };
+                if !o.def.target.in_block() || o.env.is_some() || o.def.choices[i].value == t || o.queued.is_some() {
+                    continue;
+                }
+                o.queued = Some(None);
+                ikinci.push((k.clone(), i));
+                verilen.push(format!("{k} {} -> {}", o.number(o.def.choices[i].value), o.number(t)));
+            }
+            if ikinci.is_empty() {
+                return;
+            }
+            QUEUED.store(true, Ordering::Release);
+            tracing::info!("LOD_YENIDEN: oyun dunyasi (kare basina >= {DUNYA_CIZIM} cizim); 1. adim: {}", verilen.join(", "));
+        }
+        // Yoneticinin guncellemesi ilk degisikligi alsin (asking QUEUED'i
+        // indirir), sonra bir saniye: degisiklik islensin.
+        for _ in 0..100 {
+            if !QUEUED.load(Ordering::Acquire) {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(100));
+        }
+        std::thread::sleep(std::time::Duration::from_secs(1));
+        let mut guard = state();
+        let Some(s) = guard.as_mut() else { return };
+        let mut verilen = Vec::new();
+        for (k, i) in ikinci {
+            let Some(o) = s.opts.iter_mut().find(|o| o.def.key == k.as_str()) else { continue };
+            match o.queued {
+                // 1. adim hic alinmadiysa: oyunun degeri yerine dosyadaki
+                // verilir (oyun 1'de kalmasin).
+                Some(None) => {}
+                // Arada oyuncu menuden degistirdi: onunki kalir.
+                Some(Some(_)) => continue,
+                None if o.running.is_some() => continue,
+                None => {}
+            }
+            o.queued = Some(Some(i));
+            verilen.push(format!("{k}={}", o.number(o.def.choices[i].value)));
+        }
+        if !verilen.is_empty() {
+            QUEUED.store(true, Ordering::Release);
+            tracing::info!("LOD_YENIDEN: 2. adim (dosyadaki deger): {}", verilen.join(", "));
+        }
+    });
+}
+
+#[cfg(test)]
+mod lod_yeniden_tests {
+    use super::dunyada;
+
+    #[test]
+    fn menu_ve_yukleme_dunya_degil_oyun_ici_dunya() {
+        assert!(!dunyada(11 * 120, 120));
+        assert!(!dunyada(0, 0));
+        assert!(dunyada(5000 * 60, 60));
+        assert!(!dunyada(1400 * 60, 60));
+    }
 }
 
 /// Alt+Enter switched the window, on the window's thread (`larp_gpu::on_alt_enter`).

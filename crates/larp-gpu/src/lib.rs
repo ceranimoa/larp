@@ -134,6 +134,11 @@ pub mod wcdemand;
 #[cfg(feature = "diagnostics")]
 mod writers;
 
+/// Draws run on the host so far (an ever-growing count).
+pub fn drawn_so_far() -> u64 {
+    draw::drawn()
+}
+
 pub use host::{alt_enter, on_alt_enter, on_every_report, on_failure, on_frame_thread, on_report, set_borderless};
 pub use output_mode::{set_default_present_cap, set_present_size};
 pub use hostmem::title_wc_heap;
