@@ -33,6 +33,10 @@ mod halves;
 /// `v_perm_b32` and `v_movrels_b32` lowering, a child module likewise.
 #[path = "lower/perm.rs"]
 mod perm;
+/// Gimzzy portu: a mesh program's own counts (`LARP_MESH_EXACT`, [`super::meshexact`]), a child module likewise.
+#[path = "meshcounts.rs"]
+mod meshcounts;
+use super::meshexact::MeshExact;
 
 type Why = &'static str;
 
@@ -80,6 +84,10 @@ pub(crate) struct Lowered {
     pub samplers: Vec<[u32; 4]>,
     /// The wave size the shader requires of the host, if any.
     pub wave_size: Option<u32>,
+    /// A mesh program with `LARP_MESH_EXACT` set: `exact`, or why it keeps the maxima.
+    pub mesh_class: Option<&'static str>,
+    /// A mesh program with `LARP_MESH_EXACT=verify`: what verify compares between the forms.
+    pub mesh_shape: Option<super::meshexact::Shape>,
 }
 
 pub(crate) struct Parts<'a> {
@@ -115,6 +123,10 @@ pub(crate) fn lower(parts: &Parts) -> Result<Lowered, ShaderError> {
         // The kills are counted for the attempt that stands, not for each one tried.
         LIVE_QUADS.set([0; 2]);
         match Lower::new(parts, &bad, &ask, &together, &wavewise).run() {
+            Ok(l) if l.mesh_class.is_some() && !super::meshexact::forced() => {
+                meshcounts::settled(parts, &l);
+                return Ok(l);
+            }
             Ok(l) => return Ok(l),
             Err(Stop::Retry(v, why)) => {
                 if bad.insert(v, why).is_some() {
@@ -562,6 +574,21 @@ struct Lower<'a> {
     /// The queries of the sites with a candidate body, by site ordinal
     /// ([`rayquery::OpenQuery`]).
     ray_queries: HashMap<u32, rayquery::OpenQuery>,
+    /// `LARP_MESH_EXACT` for this lowering (off for every other stage).
+    mesh_mode: MeshExact,
+    /// Mesh: where the program's own counts are ([`super::meshexact::plan`]), while it holds.
+    mesh_plan: Option<super::meshexact::Plan>,
+    /// Mesh with the switch: `exact`, or why the plan failed.
+    mesh_class: Option<&'static str>,
+    /// Mesh: the counts at the plan's block exit, clamped to the maxima (vertices, primitives).
+    mesh_counts: Option<(V, V)>,
+    /// Mesh report: the buffer's handle and this group's bucket's first byte (entry block).
+    mesh_report: Option<(V, V)>,
+    /// Mesh: the count calls and output writes made, for verify's comparison.
+    mesh_shape: super::meshexact::Shape,
+    /// Mesh: the DXIL block of the count call, and the blocks of the output writes.
+    mesh_call: Option<usize>,
+    mesh_writes: Vec<usize>,
 }
 
 /// The round mode of 16-bit float results (MODE bits 3:2: 0 nearest even, 3 toward zero)
@@ -2750,7 +2777,19 @@ impl<'a> Lower<'a> {
             }
         }
         let mut no_barrier = HashSet::new();
+        let (mut mesh_mode, mut mesh_plan, mut mesh_class) = (MeshExact::Off, None, None);
         if let StageIo::Ms(ms) = &x.native.io {
+            mesh_mode = super::mesh_exact();
+            if mesh_mode != MeshExact::Off {
+                let blocks: HashSet<usize> = x.io.exports.iter().map(|e| e.site.0).collect();
+                match super::meshexact::plan(p, &blocks, GS_ALLOC_REQ) {
+                    Ok(plan) => {
+                        mesh_plan = Some(plan);
+                        mesh_class = Some("exact");
+                    }
+                    Err(why) => mesh_class = Some(why),
+                }
+            }
             s.prims = x.prims.clone();
             s.threads = Some([ms.threads, 1, 1]);
             s.lds_dwords = ms.lds_bytes.div_ceil(4);
@@ -2961,6 +3000,14 @@ impl<'a> Lower<'a> {
             round16: round16(p),
             mode16: Some(0),
             ray_queries: HashMap::new(),
+            mesh_mode,
+            mesh_plan,
+            mesh_class,
+            mesh_counts: None,
+            mesh_report: None,
+            mesh_shape: Default::default(),
+            mesh_call: None,
+            mesh_writes: Vec::new(),
         }
     }
 
@@ -3648,6 +3695,9 @@ impl<'a> Lower<'a> {
                 i += 1;
             }
             self.close_span();
+            if self.mesh_plan.is_some_and(|plan| plan.block == b) {
+                self.mesh_counts_at().map_err(|w| unsupported(0, w))?;
+            }
             self.mask_ok = self.mask_data == MaskData::Console;
             if self.lds_meet.as_ref().is_some_and(|(_, meet)| meet[b].exit) {
                 let left = self.lds_left.exit.get(b).copied().unwrap_or(false);
@@ -3673,6 +3723,7 @@ impl<'a> Lower<'a> {
         {
             return Err(unsupported(0, "a join made after the joins were filled"));
         }
+        let mesh_shape = self.mesh_shape_now();
         if LANE_PAIRS.get() {
             self.s.pair_lanes(MEETING_MODE).map_err(|w| unsupported(0, w))?;
         }
@@ -3707,6 +3758,8 @@ impl<'a> Lower<'a> {
             dxil,
             user_data,
             samplers: self.samplers,
+            mesh_class: self.mesh_class,
+            mesh_shape,
         })
     }
 
@@ -6226,6 +6279,11 @@ impl<'a> Lower<'a> {
             // refuse them here if one hangs.
             self.s.mesh = Some(mesh);
         }
+        // `LARP_MESH_EXACT=1` with a plan: the call and the culls go at the
+        // plan's block exit, with the program's own counts (`mesh_counts_at`).
+        if self.mesh_exact_live() {
+            return Ok(());
+        }
         let e = self.s.entry;
         let void = self.s.t.void;
         let (v, p) = (
@@ -6234,6 +6292,21 @@ impl<'a> Lower<'a> {
         );
         self.s
             .op(e, "setMeshOutputCounts", Attr::NoUnwind, void, 168, &[v, p]);
+        self.mesh_counted(e);
+        self.mesh_pre_cull(mesh, p, false);
+        if self.mesh_mode.counts() && self.mesh_plan.is_none() {
+            self.mesh_fallback_group();
+        }
+        Ok(())
+    }
+
+    /// Mesh: the culls of every primitive of the declared count before any
+    /// lane exports its own, in the current block; under `index < p` where
+    /// lanes reach past `p` (or, with `always`, everywhere: `p` the
+    /// program's own count).
+    fn mesh_pre_cull(&mut self, mesh: super::shader::Mesh, p: V, always: bool) {
+        let threads = self.s.threads.expect("mesh")[0];
+        let void = self.s.t.void;
         let flat = self.mesh_thread();
         let z = self.s.m.i32(0);
         // Every primitive of the declared count starts culled, also those
@@ -6249,7 +6322,7 @@ impl<'a> Lower<'a> {
                 let past = self.s.m.i32(pass * threads);
                 self.s.m.bin(self.cur, Bin::Add, flat, past)
             };
-            let guard = ((pass + 1) * threads > mesh.max_primitives)
+            let guard = (always || (pass + 1) * threads > mesh.max_primitives)
                 .then(|| self.s.m.cmp(self.cur, pred::IULT, index, p));
             let at = self.begin_guarded(guard);
             self.s.op(
@@ -6260,9 +6333,9 @@ impl<'a> Lower<'a> {
                 169,
                 &[index, z, z, z],
             );
+            self.mesh_wrote(2);
             self.end_guarded(at, &[]);
         }
-        Ok(())
     }
 
     /// Mesh: the thread's index in the group, which is its vertex and
@@ -12563,9 +12636,30 @@ impl<'a> Lower<'a> {
                     let f = half(self, h)?.ok_or("a packed input half no element holds")?;
                     self.as_int(f)
                 } else if f16 {
-                    let f = half(self, h)?.ok_or("a packed input half no element holds")?;
+                    let mut f = half(self, h)?.ok_or("a packed input half no element holds")?;
+                    if super::interphigh::interp_high_half() == super::interphigh::InterpHigh::Live
+                        && let Fields::Valu(v) = &inst.fields
+                    {
+                        // Gimzzy portu, `LARP_INTERP_HIGH_HALF=1`: omod, then clamp, before the one
+                        // rounding to 16 bits; op_sel[3] picks the destination half, the other kept.
+                        let (omod, clamp) = (v.omod, v.clamp);
+                        if omod != 0 {
+                            let factor = [1.0f32, 2.0, 4.0, 0.5][usize::from(omod & 3)];
+                            let k = self.s.m.f32(factor.to_bits());
+                            f = self.s.m.bin(c, Bin::Mul, f, k);
+                        }
+                        if clamp {
+                            f = self.unary(7, f);
+                        }
+                        let lo = to_f16(self, f);
+                        return self.write_half(inst, lo, None);
+                    }
                     let lo = to_f16(self, f);
-                    self.low_half(inst, reg, lo)
+                    // Gimzzy portu (Darner'in duzeltmesi, VIctory e29391f): op_sel[3] ust yariyi
+                    // secer; yoksa paketli f16 girdinin ust yarisi hic yazilmaz (duman/ates/girdap
+                    // tam opak dikdortgen cizilir).
+                    let high = matches!(&inst.fields, Fields::Valu(v) if v.opsel >> 3 & 1 != 0);
+                    self.half_into(inst, reg, lo, high)
                 } else if matches!(eval, Eval::Mode(1)) {
                     // The whole dword of a flat input: both halves.
                     let h = 2 * attribute.channel;
@@ -12688,15 +12782,31 @@ impl<'a> Lower<'a> {
     /// `x` (an f16 in the low bits) as the low half of VGPR `reg`: 16-bit
     /// results keep the register's high half (GFX10).
     fn low_half(&mut self, inst: &Inst, reg: u8, x: V) -> V {
+        self.half_into(inst, reg, x, false)
+    }
+
+    /// Gimzzy portu (Darner's fix, VIctory e29391f): `x` as the low half of VGPR
+    /// `reg`, or its high half (`high`, op_sel bit 3), the other half kept.
+    /// Without the high half the V / edge-fade alpha of a packed f16
+    /// interpolant was never written: smoke, fire and vortices drew as
+    /// full-opacity rectangles.
+    fn half_into(&mut self, inst: &Inst, reg: u8, x: V, high: bool) -> V {
         let c = self.cur;
         let old = match inst.read(Reg::V(reg)).map(|o| self.i32_of(o)) {
             Some(Ok(o)) => o,
             _ => self.s.m.i32(0),
         };
-        let (high, low) = (self.s.m.i32(0xFFFF_0000), self.s.m.i32(0xFFFF));
-        let old = self.s.m.bin(c, Bin::And, old, high);
+        let (k16, low) = (self.s.m.i32(16), self.s.m.i32(0xFFFF));
         let x = self.s.m.bin(c, Bin::And, x, low);
-        self.s.m.bin(c, Bin::Or, old, x)
+        if high {
+            let old = self.s.m.bin(c, Bin::And, old, low);
+            let x = self.s.m.bin(c, Bin::Shl, x, k16);
+            self.s.m.bin(c, Bin::Or, old, x)
+        } else {
+            let keep = self.s.m.i32(0xFFFF_0000);
+            let old = self.s.m.bin(c, Bin::And, old, keep);
+            self.s.m.bin(c, Bin::Or, old, x)
+        }
     }
 
     fn image(&mut self, inst: &Inst, b: usize, i: usize) -> Result<(), Why> {
@@ -14404,7 +14514,23 @@ impl<'a> Lower<'a> {
             } else {
                 guard
             };
-            self.begin_guarded(mesh_guard)
+            // Gimzzy portu, `LARP_MESH_EXACT=1`: a lane at or past the program's own count writes nothing
+            // (a write past the count is undefined on the host).
+            let mesh_guard = match self.mesh_counts {
+                Some((v, p)) if self.mesh_mode == MeshExact::Live => {
+                    let inside = self.s.m.cmp(self.cur, pred::IULT, flat, if primitive { p } else { v });
+                    Some(match mesh_guard {
+                        Some(g) => self.s.m.bin(self.cur, Bin::And, g, inside),
+                        None => inside,
+                    })
+                }
+                _ => mesh_guard,
+            };
+            let at = self.begin_guarded(mesh_guard);
+            if matches!(e.target, Target::Position(0)) {
+                self.mesh_check_vertex(flat);
+            }
+            at
         } else {
             None
         };
@@ -14459,6 +14585,9 @@ impl<'a> Lower<'a> {
                 opcode,
                 &args,
             );
+            if mesh {
+                self.mesh_wrote(u8::from(primitive));
+            }
         }
         self.end_guarded(at, &[]);
         Ok(())
@@ -14485,6 +14614,17 @@ impl<'a> Lower<'a> {
         } else {
             guard
         };
+        // Gimzzy portu, `LARP_MESH_EXACT=1`: a lane at or past the program's own primitive count writes none.
+        let guard = match self.mesh_counts {
+            Some((_, p)) if self.mesh_mode == MeshExact::Live => {
+                let inside = self.s.m.cmp(self.cur, pred::IULT, flat, p);
+                Some(match guard {
+                    Some(g) => self.s.m.bin(self.cur, Bin::And, g, inside),
+                    None => inside,
+                })
+            }
+            _ => guard,
+        };
         let at = self.begin_guarded(guard);
         let c = self.cur;
         let z = self.s.m.i32(0);
@@ -14508,6 +14648,10 @@ impl<'a> Lower<'a> {
             }
             *slot = i;
         }
+        // `LARP_MESH_EXACT`: a primitive naming a vertex at or past the program's own vertex
+        // count is culled (live), or counted (verify).
+        let culled = self.mesh_check_primitive(flat, culled, indices);
+        let c = self.cur;
         let mut args = vec![flat];
         for i in indices {
             args.push(self.s.m.select(c, culled, z, i));
@@ -14515,6 +14659,7 @@ impl<'a> Lower<'a> {
         let void = self.s.t.void;
         self.s
             .op(c, "emitIndices", Attr::NoUnwind, void, 169, &args);
+        self.mesh_wrote(2);
         self.end_guarded(at, &[]);
         Ok(())
     }

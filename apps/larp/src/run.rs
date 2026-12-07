@@ -219,6 +219,8 @@ pub fn run(
     drop(original);
     larp_loader::report_crashes();
     larp_loader::log_crashes_to(temp.with_file_name("crashes.log"));
+    // Gimzzy portu: kanca govdelerindeki panikler yakalanir/sayilir (LARP_HOOK_CATCH=report|1).
+    larp_hle::hookguard::start();
     larp_hle::modules::kernel::report_host_aborts();
     larp_hle::runtime::use_console_timers();
     // Every thread's stack when the title stops for good (the stall observer).
@@ -270,6 +272,14 @@ pub fn run(
     // Keyboard driving and the vehicle camera auto-center switch (both opt-in).
     // SAFETY: the mapped title image; no title thread runs yet.
     unsafe { larp_hle::vehicle::install(&hash, image.base()) };
+    // Gimzzy portu: kancalarin sonuncusu, bayt kontrolleri digerlerinin biraktigini gorsun diye:
+    // oyunun 16-bit kayit seti tasmasina karsi koruma (LARP_RECSET_GUARD=report|1). Ayarsiz: hicbir sey degismez.
+    {
+        let known = larp_game::hooks::hooks(&hash).is_some();
+        let size = image.info().size_of_image as usize;
+        // SAFETY: the image is mapped at its base, `size` bytes, and no title code runs yet.
+        unsafe { larp_hle::recguard::install(image.base(), size, known) };
+    }
     let late = LateDlls {
         host: resolver.host.clone(),
         title_dir: title_dir.to_owned(),

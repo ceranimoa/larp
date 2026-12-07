@@ -13689,7 +13689,7 @@ impl Meter {
             }
             crate::reflex::line();
             crate::cardzones::report();
-            crate::submitzones::say::report(frames);
+            crate::submitzones::say::report(line_frames);
             crate::drivercache::second();
             crate::shadow::memory_line();
             // SAYAC: FG gercekten kare uretiyor mu (LARP_KOPYA_ATLA ile, dlssfg debug).

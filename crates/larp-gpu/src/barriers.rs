@@ -598,7 +598,58 @@ pub(crate) struct Read {
 /// first). A group of an unknown type or with a record count outside
 /// 1..=1024, a call of more than 256 groups, and an entry with a value
 /// outside the title's mappings, become [`FULL`] (counted).
+/// TEST ONLY (tavan olcumu, goruntuyu bilerek bozar): `LARP_TAVAN_DOSYA=<yol>`
+/// dosyadaki sayi (500 ms'de bir okunur) oyunun hangi bariyerlerinin
+/// atilacagi: 0 hicbiri; 1 tampon UAV>UAV (ALL_SHADING); 2 + tampon UAV<>SRV;
+/// 3 tum tampon bariyerleri; 4 + katman degistirmeyen doku bariyerleri;
+/// 5 + tum doku bariyerleri. Bariyerler darbogaz mi diye: ayni yerde durup
+/// seviyeler arasi fps farki.
+static TAVAN: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
+
+fn tavan() -> u8 {
+    static BASLA: std::sync::Once = std::sync::Once::new();
+    BASLA.call_once(|| {
+        let Ok(yol) = std::env::var("LARP_TAVAN_DOSYA") else { return };
+        tracing::info!("TAVAN: {yol} izleniyor (bariyer atma seviyesi)");
+        let _ = std::thread::Builder::new().name("tavan".into()).spawn(move || {
+            let mut son: Option<String> = None;
+            loop {
+                std::thread::sleep(std::time::Duration::from_millis(500));
+                // Her yazilis (icerik ayni olsa da: zaman damgasi degisir) bir durum baslatir.
+                let Ok(t) = std::fs::read_to_string(&yol) else { continue };
+                if son.as_deref() == Some(t.as_str()) {
+                    continue;
+                }
+                let Some(n) = t.trim().split_whitespace().next().and_then(|w| w.parse::<u8>().ok()) else { continue };
+                son = Some(t);
+                TAVAN.store(n, std::sync::atomic::Ordering::Relaxed);
+                tracing::info!("TAVAN: seviye {n}");
+            }
+        });
+    });
+    TAVAN.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+fn tavan_atla(g: &Global, seviye: u8) -> bool {
+    if seviye == 0 {
+        return false;
+    }
+    if seviye >= 3 {
+        return true;
+    }
+    if g.sync != [SYNC_ALL_SHADING, SYNC_ALL_SHADING] {
+        return false;
+    }
+    let (u, s) = (ACCESS_UNORDERED_ACCESS, ACCESS_SHADER_RESOURCE);
+    match g.access {
+        [a, b] if a == u && b == u => true,
+        [a, b] if seviye >= 2 && ((a == u && b == s) || (a == s && b == u)) => true,
+        _ => false,
+    }
+}
+
 pub(crate) fn read(count: u32, groups: *const u8, read: &mut Read) {
+    let seviye = tavan();
     read.kept.clear();
     read.dropped = [0; 2];
     read.orders_indirect = false;
@@ -651,6 +702,9 @@ pub(crate) fn read(count: u32, groups: *const u8, read: &mut Read) {
                             *pairs.entry(g).or_insert(0) += 1;
                             *objects.entry(r.resource).or_insert(0) += 1;
                         }
+                        if tavan_atla(&g, seviye) {
+                            continue;
+                        }
                         read.take(g);
                     }
                 }
@@ -673,7 +727,12 @@ pub(crate) fn read(count: u32, groups: *const u8, read: &mut Read) {
                                 read.told.push((r.resource, r.layout[1]));
                             }
                         }
+                        let once = read.textures.len();
                         read.texture(r);
+                        // TAVAN 4: katman degismeyen doku bariyerleri; 5: hepsi (kayit tutma kalir, bariyer gitmez).
+                        if read.textures.len() > once && (seviye >= 5 || (seviye >= 4 && r.layout[0] == r.layout[1])) {
+                            read.textures.pop();
+                        }
                     }
                 }
                 _ => {

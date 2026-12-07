@@ -633,6 +633,7 @@ pub fn load(path: PathBuf) {
         };
         println!("resolution     the title's output size this run: {given}");
     }
+    let komut = path.with_file_name("ayar_komut.txt");
     *state() = Some(State {
         path,
         file,
@@ -643,6 +644,52 @@ pub fn load(path: PathBuf) {
         applied: false,
     });
     larp_gpu::on_alt_enter(alt_enter_switched);
+    komut_izle(komut);
+}
+
+/// DENEME (LARP_AYAR_KOMUT=1): ayarlarin yanindaki `ayar_komut.txt`
+/// degisince (500 ms'de bir bakilir) her `key = value` satiri F10
+/// menusundeki degisiklik gibi uygulanir: dosyaya yazilir, oyuna hemen (ya
+/// da secenegin dedigi zaman) verilir. Disaridan betikle, oyuncu ayni yerde
+/// dururken ayar taramasi (cizim sayisina etkisi) icin. Acilista var olan
+/// dosyanin icerigi uygulanmaz.
+fn komut_izle(komut: PathBuf) {
+    if std::env::var("LARP_AYAR_KOMUT").as_deref() != Ok("1") {
+        return;
+    }
+    tracing::info!("AYAR_KOMUT: {} izleniyor", komut.display());
+    let _ = std::thread::Builder::new().name("ayar-komut".into()).spawn(move || {
+        let mut son = std::fs::metadata(&komut).and_then(|m| m.modified()).ok();
+        loop {
+            std::thread::sleep(std::time::Duration::from_millis(500));
+            let Ok(m) = std::fs::metadata(&komut).and_then(|m| m.modified()) else { continue };
+            if son == Some(m) {
+                continue;
+            }
+            son = Some(m);
+            let Ok(text) = std::fs::read_to_string(&komut) else { continue };
+            let mut verilen = Vec::new();
+            let mut guard = state();
+            let Some(s) = guard.as_mut() else { continue };
+            for line in text.lines() {
+                let Some((k, v)) = line.split_once('=') else { continue };
+                let (k, v) = (k.trim(), v.trim());
+                let Some(o) = s.opts.iter().position(|o| o.def.key == k) else {
+                    tracing::warn!("AYAR_KOMUT: bilinmeyen anahtar {k}");
+                    continue;
+                };
+                match parse(s.opts[o].def, v) {
+                    Some(pick) => {
+                        menu::change(s, o, pick);
+                        verilen.push(format!("{k}={v}"));
+                    }
+                    None => tracing::warn!("AYAR_KOMUT: {k} icin gecersiz deger {v}"),
+                }
+            }
+            drop(guard);
+            tracing::info!("AYAR_KOMUT: uygulandi: {}", verilen.join(", "));
+        }
+    });
 }
 
 /// Alt+Enter switched the window, on the window's thread (`larp_gpu::on_alt_enter`).

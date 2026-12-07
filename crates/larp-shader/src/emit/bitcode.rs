@@ -538,6 +538,11 @@ impl Module {
         g
     }
 
+    /// Gimzzy portu (MESH_EXACT): blocks made so far.
+    pub fn block_count(&self) -> usize {
+        self.blocks.len()
+    }
+
     pub fn new_block(&mut self) -> usize {
         self.blocks.push(Block::default());
         self.blocks.len() - 1

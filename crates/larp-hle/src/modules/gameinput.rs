@@ -32,6 +32,8 @@ mod ps5_trigger;
 mod script;
 mod sdl;
 mod stats;
+/// Kisa basis/birakislar oyuna sirayla (`LARP_PAD_KENAR=1`).
+mod kenar;
 
 /// Whether a PlayStation pad (DualSense, DualSense Edge, or DualShock 4) is connected over HID.
 pub fn playstation_pad_present() -> bool {
@@ -668,6 +670,33 @@ struct Slot {
     connected: bool,
     sequence: u64,
     history: VecDeque<Ref>,
+    /// `LARP_PAD_KENAR`: the sequence of the reading the title last got as current.
+    served: u64,
+}
+
+/// `LARP_PAD_KENAR`: the reading of `slot` to give as current now (its
+/// sequence), one transient edge at a time after the last one given
+/// ([`kenar::choose`]); `newest` when there is none, or the last one given
+/// is gone from the history.
+fn kenar_sec(slot: &mut Slot, newest: u64) -> u64 {
+    let pad = |r: &Ref| match r.value {
+        Value::Pad(p) => Some(p),
+        _ => None,
+    };
+    let chosen = (|| {
+        let pos = slot.history.iter().position(|r| r.sequence == slot.served)?;
+        let base = pad(&slot.history[pos])?;
+        let later: Vec<(u64, u64, PadState)> =
+            slot.history.iter().skip(pos + 1).filter_map(|r| Some((r.sequence, r.timestamp, pad(r)?))).collect();
+        if later.is_empty() {
+            return Some(slot.served);
+        }
+        let times: Vec<(u64, PadState)> = later.iter().map(|&(_, t, p)| (t, p)).collect();
+        Some(later[kenar::choose(&base, &times)].0)
+    })()
+    .unwrap_or(newest);
+    slot.served = chosen;
+    chosen
 }
 
 struct State {
@@ -1034,6 +1063,23 @@ extern "system" fn current_reading(
             Some(i) if !state.slots[i].connected => return fail(out, DEVICE_DISCONNECTED),
             Some(i) => newest(i),
         }
+    };
+    // `LARP_PAD_KENAR=1`: a press and release between two of the title's
+    // reads are both given, one read each (`kenar`).
+    let picked = if kenar::on() {
+        found.and_then(|r| match r.value {
+            Value::Pad(_) => Some((hub.index(r.device)?, r.sequence)),
+            _ => None,
+        })
+    } else {
+        None
+    };
+    let found = match picked {
+        Some((i, newest_sequence)) => {
+            let sequence = kenar_sec(&mut state.slots[i], newest_sequence);
+            state.slots[i].history.iter().find(|r| r.sequence == sequence)
+        }
+        None => found,
     };
     tracing::trace!(
         kind = format_args!("{kind:#x}"),

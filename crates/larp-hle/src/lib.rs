@@ -29,6 +29,9 @@ macro_rules! assert_layout {
 }
 
 pub mod firstperson;
+/// Gimzzy 3.0.0 portu: kancalarda panik yakalama (LARP_HOOK_CATCH) ve kayit seti tasma korumasi (LARP_RECSET_GUARD).
+pub mod hookguard;
+pub mod recguard;
 mod host;
 pub mod mousehook;
 pub mod modules;

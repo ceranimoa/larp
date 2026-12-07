@@ -294,7 +294,8 @@ pub(crate) mod say {
     }
     /// Kopya sayaclari: [gelen Heap, Object, Taken, Pieces, gonderilen CopyBufferRegion,
     /// ayni hedef+kaynak+kayma ile bosluk<=256 birlesebilir, <=4096, toplam bayt, cagri]
-    pub(crate) static KOPYA: [AtomicU64; 19] = [const { AtomicU64::new(0) }; 19];
+    /// [19]: heap duyurularinda gecen sure ns (kilit + kopya, tum is parcaciklari), [20]: kilit beklemesi ns.
+    pub(crate) static KOPYA: [AtomicU64; 21] = [const { AtomicU64::new(0) }; 21];
     /// Kare basina ms (toplam) ve tek seferlik en uzun ms, buyukten kucuge.
     pub(crate) fn report(frames: f64) {
         if !on() { return; }
@@ -311,5 +312,19 @@ pub(crate) mod say {
             "KOPYA kare basina: gelen heap {:.0} object {:.0} taken {:.0} pieces {:.0}; gonderilen {:.0}; bosluk<=256 birlesir {:.0}, <=4096 {:.0}; {:.0} bayt; {:.0} cagri; {:.0} grup; dogrudan {:.0} yazma {:.0} bayt; doku kopyasi: yukleme {:.0} mip {:.0} nesne {:.0}; mip islem {:.0} yeniden yapilan yuva {:.0}; gonderimin kendi hazirladigi doku {:.0} ({:.0} bayt)",
             k[0], k[1], k[2], k[3], k[4], k[5], k[6], k[7], k[8], k[9], k[11], k[10], k[12], k[13], k[14], k[16], k[15], k[17], k[18]
         );
+        // HEAP_KILITSIZ: bu araliktaki mod, sonra ab modunda 30 sn'de bir degistir.
+        let m = crate::heapfeed::kilitsiz_mod();
+        let simdi = crate::heapfeed::KILITSIZ_SIMDI.load(Ordering::Relaxed);
+        tracing::info!(
+            "HEAP YAZMA kare basina: {:.2} ms (kilit bekleme {:.2} ms), kilitsiz {}",
+            k[19] / 1e6,
+            k[20] / 1e6,
+            match m { 0 => 0, 1 => 1, _ => u8::from(simdi) }
+        );
+        if m == 2 {
+            static T0: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
+            let s = T0.get_or_init(std::time::Instant::now).elapsed().as_secs();
+            crate::heapfeed::KILITSIZ_SIMDI.store((s / 30) % 2 == 1, Ordering::Relaxed);
+        }
     }
 }

@@ -341,8 +341,14 @@ impl Feed {
         // the CPU maps: the bytes go straight there, no upload, no copy.
         let base = MAPPED.load(Ordering::Acquire);
         if !base.is_null() {
-            // SAFETY: the mapped buffer holds the heap's whole range from `start`.
-            take(from, unsafe { base.add(from - start) }, to - from);
+            if kilitsiz_mod() != 0 {
+                // Kilitsiz yol ayni anda calisabilir: ayni seritler.
+                let bekleme = serit_yaz(base, start, from, to);
+                crate::submitzones::say::KOPYA[20].fetch_add(bekleme, Ordering::Relaxed);
+            } else {
+                // SAFETY: the mapped buffer holds the heap's whole range from `start`.
+                take(from, unsafe { base.add(from - start) }, to - from);
+            }
             crate::submitzones::say::KOPYA[10].fetch_add(len, Ordering::Relaxed);
             crate::submitzones::say::KOPYA[11].fetch_add(1, Ordering::Relaxed);
             return Ok(());
@@ -465,6 +471,112 @@ pub(crate) fn dogrudan() -> bool {
     *ON.get_or_init(|| std::env::var("LARP_HEAP_DOGRUDAN").as_deref() == Ok("1"))
 }
 
+/// DENEME (LARP_HEAP_KILITSIZ): HEAP_DOGRUDAN'da her duyurunun baytlari
+/// karta (PCIe uzerinden) feed'in TEK kilidi altinda yaziliyordu: kare
+/// basina ~65 bin yazma / ~160 MB, butun oyun is parcaciklari bu kilitte
+/// sira bekliyor (profil: kare is parcacigi zamaninin ~%18'i kopyada,
+/// kilit beklemesi zincirinde 5 is parcacigi). Kilitsiz yolda kopya
+/// feed'in kilidini almaz; heap'in title araligi 64 KiB parcalara bolunur,
+/// her parca 256 seritten birinin kilidi altinda yazilir. Ayni baytlara iki
+/// duyuru yine sirayla yazar (sonraki kopya title bellegini sonra okur: tek
+/// kilitteki sira bayt basina korunur); farkli parcalar ayni anda.
+/// Kartin kendi araliklari ([`cards_own`]) okuma kilidi altinda, kopya
+/// bitene kadar (kare donusunde degisirken yazma olmaz, tek kilitteki gibi).
+/// `1`: hep acik; `ab`: 30 sn kapali / 30 sn acik sirayla (olcum;
+/// `submitzones::say::report` degistirir); baska: kapali (eski yol).
+pub(crate) fn kilitsiz_mod() -> u8 {
+    static MOD: OnceLock<u8> = OnceLock::new();
+    *MOD.get_or_init(|| {
+        let m = match std::env::var("LARP_HEAP_KILITSIZ").as_deref().map(str::trim) {
+            Ok("1") => 1,
+            Ok("ab") => 2,
+            _ => 0,
+        };
+        if m != 0 {
+            tracing::info!("HEAP_KILITSIZ: dogrudan heap yazmalari tek kilit yerine 256 seritte (mod {m}; 2 = 30 sn ab)");
+        }
+        m
+    })
+}
+
+/// `ab` modunda su an kilitsiz mi (`submitzones::say::report` 30 sn'de bir degistirir).
+pub(crate) static KILITSIZ_SIMDI: AtomicBool = AtomicBool::new(false);
+
+fn kilitsiz() -> bool {
+    match kilitsiz_mod() {
+        0 => false,
+        1 => true,
+        _ => KILITSIZ_SIMDI.load(Ordering::Relaxed),
+    }
+}
+
+const SERIT_KAYMA: u32 = 16;
+const SERIT: usize = 256;
+static SERITLER: [Mutex<()>; SERIT] = [const { Mutex::new(()) }; SERIT];
+
+/// [`cards_own`]'un kilitsiz yol icin kopyasi.
+static CARDS_OWN: std::sync::RwLock<Vec<(usize, usize)>> = std::sync::RwLock::new(Vec::new());
+
+/// Title baytlari `[from, to)` esli kart tamponuna (heap `start`'tan),
+/// 64 KiB parca parca, her parca kendi seridinin kilidi altinda. Donus:
+/// kilit beklemesi (ns).
+fn serit_yaz(base: *mut u8, start: usize, from: usize, to: usize) -> u64 {
+    let mut bekleme = 0u64;
+    let mut at = from;
+    while at < to {
+        let e = (((at >> SERIT_KAYMA) + 1) << SERIT_KAYMA).min(to);
+        let kilit = &SERITLER[(at >> SERIT_KAYMA) & (SERIT - 1)];
+        let _g = match kilit.try_lock() {
+            Ok(g) => g,
+            Err(std::sync::TryLockError::Poisoned(p)) => p.into_inner(),
+            Err(std::sync::TryLockError::WouldBlock) => {
+                let t = std::time::Instant::now();
+                let g = kilit.lock().unwrap_or_else(|e| e.into_inner());
+                bekleme += t.elapsed().as_nanos() as u64;
+                g
+            }
+        };
+        // SAFETY: the mapped buffer holds the heap's whole range from `start`.
+        take(at, unsafe { base.add(at - start) }, e - at);
+        at = e;
+    }
+    bekleme
+}
+
+/// Kilitsiz duyuru: [`written`]'in kilitli yolunun yaptigi (kartin kendi
+/// araliklari disinda kalan baytlar karta, sayaclar), feed'in kilidi
+/// olmadan. Donus: serit beklemesi (ns).
+fn kilitsiz_yaz(base: *mut u8, start: usize, stop: usize, address: usize, end: usize, event: Event) -> u64 {
+    let (from, to) = (address.max(start), end.min(stop));
+    if from >= to {
+        return 0;
+    }
+    let own = CARDS_OWN.read().unwrap_or_else(|e| e.into_inner());
+    let mut bekleme = 0u64;
+    let mut kept = 0usize;
+    let mut yaz = |a: usize, b: usize| {
+        bekleme += serit_yaz(base, start, a, b);
+        kept += b - a;
+        count(2 * event as usize, 1);
+        count(2 * event as usize + 1, (b - a) as u64);
+        crate::submitzones::say::KOPYA[10].fetch_add((b - a) as u64, Ordering::Relaxed);
+        crate::submitzones::say::KOPYA[11].fetch_add(1, Ordering::Relaxed);
+    };
+    if own.iter().any(|&(a, b)| a < to && b > from) {
+        for (a, b) in outside(from, to, &own) {
+            yaz(a, b);
+        }
+    } else {
+        yaz(from, to);
+    }
+    drop(own);
+    if kept < to - from {
+        count(REFUSED, 1);
+        count(REFUSED + 1, (to - from - kept) as u64);
+    }
+    bekleme
+}
+
 /// The card buffer's CPU mapping ([`dogrudan`]), set before [`fill`].
 pub(crate) fn set_mapped(data: *mut u8) {
     MAPPED.store(data, Ordering::Release);
@@ -527,6 +639,23 @@ pub fn written(address: usize, len: usize, event: Event) {
     if stop != 0 && (address >= stop || end <= start) {
         return;
     }
+    let t0 = std::time::Instant::now();
+    // DENEME (LARP_HEAP_KILITSIZ): feed'in kilidi olmadan, seritlerde.
+    if stop != 0 && kilitsiz() {
+        let base = MAPPED.load(Ordering::Acquire);
+        if !base.is_null() {
+            let bekleme = kilitsiz_yaz(base, start, stop, address, end, event);
+            crate::submitzones::say::KOPYA[20].fetch_add(bekleme, Ordering::Relaxed);
+            crate::submitzones::say::KOPYA[19].fetch_add(t0.elapsed().as_nanos() as u64, Ordering::Relaxed);
+            return;
+        }
+    }
+    written_kilitli(address, len, event, end);
+    crate::submitzones::say::KOPYA[19].fetch_add(t0.elapsed().as_nanos() as u64, Ordering::Relaxed);
+}
+
+/// [`written`]'in feed kilidi altindaki yolu (eski yol).
+fn written_kilitli(address: usize, len: usize, event: Event, end: usize) {
     // Where the bytes not yet queued begin, and upload memory made for the
     // range there.
     let mut at = address;
@@ -534,7 +663,16 @@ pub fn written(address: usize, len: usize, event: Event) {
     // Whether this announcement is counted among those refused in part.
     let mut refused = false;
     loop {
-        let mut feed = feed();
+        let mut feed = match FEED.try_lock() {
+            Ok(g) => g,
+            Err(std::sync::TryLockError::Poisoned(p)) => p.into_inner(),
+            Err(std::sync::TryLockError::WouldBlock) => {
+                let t = std::time::Instant::now();
+                let g = feed();
+                crate::submitzones::say::KOPYA[20].fetch_add(t.elapsed().as_nanos() as u64, Ordering::Relaxed);
+                g
+            }
+        };
         let held = std::time::Instant::now();
         let Some(heap) = &feed.heap else {
             drop(feed);
@@ -618,6 +756,9 @@ pub fn cards_own(ranges: &[(usize, usize)]) {
             Some(last) if a <= last.1 => last.1 = last.1.max(b),
             _ => joined.push((a, b)),
         }
+    }
+    if kilitsiz_mod() != 0 {
+        *CARDS_OWN.write().unwrap_or_else(|e| e.into_inner()) = joined.clone();
     }
     feed().cards_own = joined;
 }
@@ -1529,7 +1670,7 @@ pub(crate) fn line(frames: f64) {
         Event::Layer,
     ]
     .map(e);
-    tracing::debug!(
+    tracing::info!(
         "the fed graphics heap per frame: copies queued (MB) at cache write-backs {:.1} ({:.2}), the frame heaps' flip \
          {:.1} ({:.2}), transient releases {:.1} ({:.2}), transient kicks {:.1} ({:.2}), retired transient pages still held at an \
          enqueue {:.1} ({:.2}), the material constants {:.1} \

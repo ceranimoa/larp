@@ -50,6 +50,21 @@ pub(crate) fn counts() -> (u64, u64) {
 fn build() -> &'static [u8; 32] {
     static BUILD: OnceLock<[u8; 32]> = OnceLock::new();
     BUILD.get_or_init(|| {
+        // Gimzzy portu: LARP_MESH_EXACT aciksa kac mesh programinin kendi sayisini kullandigi, degistikce 20 sn'de bir.
+        if larp_shader::emit::mesh_exact_summary().is_some() {
+            let _ = std::thread::Builder::new().name("larp mesh exact line".into()).spawn(|| {
+                let mut last = String::new();
+                loop {
+                    std::thread::sleep(std::time::Duration::from_secs(20));
+                    if let Some(line) = larp_shader::emit::mesh_exact_summary()
+                        && line != last
+                    {
+                        tracing::info!("{line}");
+                        last = line;
+                    }
+                }
+            });
+        }
         let limit = larp_shader::emit::loop_limit();
         if limit != larp_shader::emit::DEFAULT_LOOP_LIMIT {
             tracing::info!(

@@ -109,6 +109,11 @@ mod counted;
 #[cfg(any(feature = "host", all(test, windows)))]
 pub mod host;
 mod lower;
+/// Gimzzy portu: 16-bit interpolasyon ust yari (LARP_INTERP_HIGH_HALF).
+pub mod interphigh;
+/// Gimzzy portu: mesh programlarinin kendi sayilari (LARP_MESH_EXACT).
+mod meshexact;
+pub use meshexact::{MeshExact, mesh_exact, mesh_exact_setting, summary as mesh_exact_summary};
 mod made;
 mod own_bits;
 mod rect;
